@@ -17,27 +17,6 @@ from piu_annotate.utils import make_basename_url_safe
 from cli.page_content.skills_page import make_skills_dataframe
 
 
-def guess_level_from_shortname(shortname: str) -> int:
-    """ """
-    shortname = shortname.replace('_INFOBAR_TITLE_', '_')
-    shortname = shortname.replace('_HALFDOUBLE_', '_')
-    try:
-        return int(shortname.split('_')[-2][1:])
-    except:
-        logger.error(shortname)
-        return ''
-
-def guess_sord_from_shortname(shortname: str) -> str:
-    """ """
-    shortname = shortname.replace('_INFOBAR_TITLE_', '_')
-    shortname = shortname.replace('_HALFDOUBLE_', '_')
-    try:
-        return shortname.split('_')[-2][0]
-    except:
-        logger.error(shortname)
-        return ''
-
-
 class ChartSimilarity:
     def __init__(
         self,

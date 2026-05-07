@@ -34,7 +34,7 @@ def guess_sord_from_shortname(shortname: str) -> str:
     shortname = shortname.replace('_INFOBAR_1_', '_')
     shortname = shortname.replace('_HALFDOUBLE_', '_')
     try:
-        return shortname.split('_')[-2][0]
+        return shortname.split('_')[-2][0].upper()
     except:
         logger.error(shortname)
         return ''
@@ -106,7 +106,11 @@ class SegmentSimilarity:
         """
         query_sord = self.shortname_to_sord[shortname]
         query_level = self.shortname_to_level[shortname]
-        knn: NearestNeighbors = self.sord_to_knns[query_sord]
+        try:
+            knn: NearestNeighbors = self.sord_to_knns[query_sord]
+        except:
+            logger.error(f'Bad {query_sord=} from {shortname=}')
+            import code; code.interact(local=dict(globals(), **locals()))
         sections: list[tuple[str, int]] = self.sord_to_sections[query_sord]
         
         query_idx = self.sections.index((shortname, section_idx))
