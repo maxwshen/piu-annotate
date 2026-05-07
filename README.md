@@ -109,7 +109,7 @@ cp artifacts/chartstructs/050726/lgbm-120524/page-content/* /home/piu-vis-ss/pub
 python -m debug.check_hands --chart_struct_csv_folder artifacts/chartstructs/050726/lgbm-120524/
 ```
 
-2. Import manual jsons
+2. Import manual jsons. Manual jsons can be created through the front-end web app to fix annotation issues. The code here converts manual jsons to chartstructs.  
 
 ```bash
 python -m ingest.update_folder_chartstruct_with_json --chart_struct_csv_folder artifacts/chartstructs/050726/ --chart_json_folder artifacts/manual-jsons/manual-annot-122824 --output_folder artifacts/manual-chartstructs/122824/
@@ -119,7 +119,7 @@ python -m ingest.update_folder_chartstruct_with_json --chart_struct_csv_folder a
 python -m ingest.match_cs_to_json --chart_struct_csv_folder artifacts/chartstructs/050726/ --manual_json_folder artifacts/manual-jsons/
 ```
 
-3. Rerun predictions, updating with manual annotations only
+3. Rerun predictions. Charts with manual annotations skip ML predictions, and just have their input copied to the output. 
 
 ```bash
 python -m limbuse.predict_limbs --config /home/maxwshen/piu-annotate/artifacts/models/120524/model-config.yaml --chart_struct_csv_folder artifacts/chartstructs/050726/ --rerun_manual True
