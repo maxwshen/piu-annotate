@@ -4,6 +4,7 @@ from dataclasses import FrozenInstanceError, replace
 import hashlib
 import json
 from pathlib import Path
+import stat
 
 import numpy as np
 import pandas as pd
@@ -883,6 +884,86 @@ def test_writer_failure_cleans_its_stage_and_preserves_installed_output(
     assert not (output.parent / f".{output.name}.backup").exists()
 
 
+def test_writer_failure_cleanup_refuses_a_rebound_foreign_stage(
+    evaluation_repository, monkeypatch
+):
+    output = evaluation_repository / "evaluation"
+    foreign = output.parent / "foreign-stage"
+    foreign.mkdir()
+    (foreign / "foreign.txt").write_text("foreign", encoding="utf-8")
+    stolen = output.parent / "owned-stage-stolen"
+    original_open = evaluation.os.open
+    original_claim = artifact_primitives._rename_noreplace
+    injected = False
+
+    def fail_on_slices(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "slices.csv":
+            raise OSError("injected slices failure")
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    def swap_before_cleanup_claim(parent_fd, source, target):
+        nonlocal injected
+        if ".staging-" in source and not injected:
+            injected = True
+            stage = output.parent / source
+            stage.rename(stolen)
+            foreign.rename(stage)
+        return original_claim(parent_fd, source, target)
+
+    monkeypatch.setattr(evaluation.os, "open", fail_on_slices)
+    monkeypatch.setattr(
+        artifact_primitives, "_rename_noreplace", swap_before_cleanup_claim
+    )
+
+    with pytest.raises(OSError, match="injected slices failure"):
+        write_evaluation(_writer_records(), output)
+
+    rebound = next(output.parent.glob(f".{output.name}.staging-*"))
+    assert (rebound / "foreign.txt").read_text(encoding="utf-8") == "foreign"
+    assert (stolen / "predictions.csv").is_file()
+    assert (stolen / "metrics.json").is_file()
+    assert not list(output.parent.glob(".artifact-claim-*"))
+    assert not output.exists()
+
+
+def test_writer_fsyncs_payload_directory_before_claim_and_install(
+    evaluation_repository, monkeypatch
+):
+    output = evaluation_repository / "evaluation"
+    parent_identity = (
+        evaluation_repository.stat().st_dev,
+        evaluation_repository.stat().st_ino,
+    )
+    events = []
+    original_fsync = evaluation.os.fsync
+
+    def record_fsync(descriptor):
+        metadata = evaluation.os.fstat(descriptor)
+        identity = (metadata.st_dev, metadata.st_ino)
+        if stat.S_ISREG(metadata.st_mode):
+            events.append("file")
+        elif identity == parent_identity:
+            events.append("parent")
+        elif stat.S_ISDIR(metadata.st_mode):
+            events.append("stage")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(evaluation.os, "fsync", record_fsync)
+
+    write_evaluation(_writer_records(), output)
+
+    assert events == [
+        "parent",
+        "file",
+        "file",
+        "file",
+        "file",
+        "stage",
+        "parent",
+        "parent",
+    ]
+
+
 def test_writer_pins_stage_fd_and_preserves_rebound_entries(
     evaluation_repository, monkeypatch
 ):
@@ -963,7 +1044,7 @@ def test_writer_reports_committed_success_when_old_backup_cleanup_is_deferred(
 
     def fail_first_backup_cleanup(path, *args, **kwargs):
         nonlocal failed
-        if Path(path).name == backup.name and not failed:
+        if Path(path).name.startswith(".artifact-claim-") and not failed:
             failed = True
             raise OSError("injected committed cleanup failure")
         return original_rmtree(path, *args, **kwargs)

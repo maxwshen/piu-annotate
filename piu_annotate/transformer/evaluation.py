@@ -13,14 +13,17 @@ from numbers import Integral, Real
 import os
 from pathlib import Path
 import secrets
-import shutil
 import stat
 from typing import Literal
 
 import numpy as np
 import pandas as pd
 
-from .artifacts import atomic_replace_directory_at
+from .artifacts import (
+    ClaimIdentityError,
+    atomic_replace_directory_at,
+    cleanup_owned_directory_at,
+)
 
 SCHEMA_VERSION = "limbuse-evaluation-v1"
 NLL_EPSILON = 1e-15
@@ -869,13 +872,17 @@ def _stage_identity(parent_fd: int, stage_name: str, stage_fd: int) -> tuple[int
     return pinned.st_dev, pinned.st_ino
 
 
-def _create_staging_directory_at(parent_fd: int, output_name: str) -> tuple[str, int]:
+def _create_staging_directory_at(
+    parent_fd: int, output_name: str
+) -> tuple[str, int, str]:
     for _ in range(100):
-        stage_name = f".{output_name}.staging-{secrets.token_hex(8)}"
+        owner_nonce = secrets.token_hex(32)
+        stage_name = f".{output_name}.staging-{owner_nonce[:16]}"
         try:
             os.mkdir(stage_name, 0o700, dir_fd=parent_fd)
         except FileExistsError:
             continue
+        os.fsync(parent_fd)
         try:
             stage_fd = os.open(
                 stage_name,
@@ -891,7 +898,7 @@ def _create_staging_directory_at(parent_fd: int, output_name: str) -> tuple[str,
         except BaseException:
             os.close(stage_fd)
             raise
-        return stage_name, stage_fd
+        return stage_name, stage_fd, owner_nonce
     raise FileExistsError("could not allocate a unique evaluation staging directory")
 
 
@@ -928,9 +935,25 @@ def _write_bytes_at(stage_fd: int, filename: str, payload: bytes) -> None:
         os.close(descriptor)
 
 
-def _cleanup_staging_at(parent_fd: int, stage_name: str, stage_fd: int) -> None:
-    _stage_identity(parent_fd, stage_name, stage_fd)
-    shutil.rmtree(stage_name, dir_fd=parent_fd)
+def _cleanup_staging_at(
+    parent_fd: int,
+    stage_name: str,
+    stage_fd: int,
+    owner_nonce: str,
+) -> None:
+    pinned = os.fstat(stage_fd)
+    if not stat.S_ISDIR(pinned.st_mode):
+        raise _AmbiguousStagingError("pinned staging descriptor is not a directory")
+    try:
+        cleanup_owned_directory_at(
+            parent_fd,
+            stage_name,
+            pinned,
+            owner_nonce=owner_nonce,
+            description="staging directory",
+        )
+    except ClaimIdentityError as error:
+        raise _AmbiguousStagingError(str(error)) from error
 
 
 @contextmanager
@@ -1130,7 +1153,7 @@ def write_evaluation(
                     raise FileExistsError(f"output already exists: {output_name}")
                 _read_owned_metadata(output)
 
-            stage_name, stage_fd = _create_staging_directory_at(
+            stage_name, stage_fd, stage_owner_nonce = _create_staging_directory_at(
                 parent_fd, output_name
             )
             try:
@@ -1138,6 +1161,7 @@ def write_evaluation(
                 _write_bytes_at(stage_fd, "metrics.json", metrics_payload)
                 _write_bytes_at(stage_fd, "slices.csv", slices_payload)
                 _write_bytes_at(stage_fd, "metadata.json", metadata_payload)
+                os.fsync(stage_fd)
                 stage_identity = _stage_identity(
                     parent_fd, stage_name, stage_fd
                 )
@@ -1147,11 +1171,17 @@ def write_evaluation(
                     output_name,
                     rebuild=bool(rebuild),
                     expected_staged_identity=stage_identity,
+                    staged_owner_nonce=stage_owner_nonce,
                 )
             except BaseException as error:
-                if not isinstance(error, _AmbiguousStagingError):
+                if not isinstance(error, (_AmbiguousStagingError, ClaimIdentityError)):
                     try:
-                        _cleanup_staging_at(parent_fd, stage_name, stage_fd)
+                        _cleanup_staging_at(
+                            parent_fd,
+                            stage_name,
+                            stage_fd,
+                            stage_owner_nonce,
+                        )
                     except _AmbiguousStagingError:
                         pass
                 raise

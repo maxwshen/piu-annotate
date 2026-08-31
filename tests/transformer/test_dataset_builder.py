@@ -114,18 +114,25 @@ def test_failed_rebuild_cleans_owned_staging_and_allows_retry(
     staged = output.with_name(f"{output.name}.staging")
     backup = output.with_name(f".{output.name}.backup")
     owner = output.with_name(f".{output.name}.backup-owner.json")
-    original_rename = artifact_primitives.os.rename
+    original_rename = artifact_primitives._rename_noreplace
+    failed = False
 
-    def fail_staged_install(source_name, target_name, *args, **kwargs):
+    def fail_staged_install(parent_fd, source_name, target_name):
+        nonlocal failed
         if (
-            Path(source_name).name == staged.name
+            source_name.startswith(".artifact-claim-")
             and Path(target_name).name == output.name
+            and (tmp_path / source_name / "manifest.csv").is_file()
+            and not failed
         ):
+            failed = True
             raise OSError("injected staged install failure")
-        return original_rename(source_name, target_name, *args, **kwargs)
+        return original_rename(parent_fd, source_name, target_name)
 
     with monkeypatch.context() as patch:
-        patch.setattr(artifact_primitives.os, "rename", fail_staged_install)
+        patch.setattr(
+            artifact_primitives, "_rename_noreplace", fail_staged_install
+        )
         with pytest.raises(OSError, match="injected staged install failure"):
             build_canonical_dataset(config)
 
@@ -156,7 +163,7 @@ def test_rebuild_commits_when_old_backup_cleanup_is_deferred(
 
     def fail_first_backup_cleanup(path, *args, **kwargs):
         nonlocal failed
-        if Path(path).name == backup.name and not failed:
+        if Path(path).name.startswith(".artifact-claim-") and not failed:
             failed = True
             raise OSError("injected committed cleanup failure")
         return original_rmtree(path, *args, **kwargs)

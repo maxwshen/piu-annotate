@@ -1,11 +1,21 @@
-"""Deterministic primitives shared by limb-use artifact builders."""
+"""Deterministic primitives shared by limb-use artifact builders.
 
+The atomic directory protocol is a crash-safety and cooperation boundary, not
+an authentication boundary.  It protects against process/system crashes,
+accidental foreign sibling entries, and cooperating builders that honor the
+per-output lock.  A hostile process with the same filesystem credentials can
+read and forge every sidecar and coordinate races, so no on-disk nonce can
+authenticate ownership against that threat without an external trust anchor.
+"""
+
+import ctypes
 from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
 import json
 import os
 from pathlib import Path
+import secrets
 import shutil
 import stat
 
@@ -27,6 +37,32 @@ class AtomicReplaceResult:
     committed: bool
     cleanup_pending: bool
     backup_path: Path | None
+
+
+@dataclass(frozen=True)
+class _BackupOwner:
+    metadata: os.stat_result
+    nonce: str
+
+
+class ClaimIdentityError(RuntimeError):
+    """A quarantined entry did not match the identity checked before claim."""
+
+
+_NONCE_BYTES = 32
+_NONCE_HEX_LENGTH = _NONCE_BYTES * 2
+_RENAME_NOREPLACE = 1
+_libc = ctypes.CDLL(None, use_errno=True)
+_renameat2 = getattr(_libc, "renameat2", None)
+if _renameat2 is not None:
+    _renameat2.argtypes = [
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
+    ]
+    _renameat2.restype = ctypes.c_int
 
 
 def chart_input_hash(df):
@@ -108,16 +144,6 @@ def _component_name(name, description: str) -> str:
     return value
 
 
-def _directory_entry_exists(parent_fd: int, name: str, description: str) -> bool:
-    try:
-        metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    if not stat.S_ISDIR(metadata.st_mode):
-        raise ValueError(f"{description} must be a directory, not a link: {name}")
-    return True
-
-
 def _entry_metadata(parent_fd: int, name: str):
     try:
         return os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -150,17 +176,142 @@ def _same_identity(metadata, expected) -> bool:
     )
 
 
-def _unlink_if_same(parent_fd: int, name: str, expected) -> None:
-    metadata = _entry_metadata(parent_fd, name)
-    if not _same_identity(metadata, expected):
-        raise RuntimeError(f"owned sibling changed identity before removal: {name}")
-    os.unlink(name, dir_fd=parent_fd)
+def _new_owner_nonce() -> str:
+    return secrets.token_hex(_NONCE_BYTES)
+
+
+def _valid_owner_nonce(value) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == _NONCE_HEX_LENGTH
+        and all(character in "0123456789abcdef" for character in value)
+    )
+
+
+def _rename_noreplace(parent_fd: int, source_name: str, target_name: str) -> None:
+    """Rename one pinned-parent entry without ever replacing the target."""
+    if _renameat2 is None:
+        raise RuntimeError("atomic no-replace directory rename is unavailable")
+    result = _renameat2(
+        parent_fd,
+        os.fsencode(source_name),
+        parent_fd,
+        os.fsencode(target_name),
+        _RENAME_NOREPLACE,
+    )
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(
+            error_number,
+            os.strerror(error_number),
+            f"{source_name} -> {target_name}",
+        )
+    os.fsync(parent_fd)
+
+
+def _claim_name(owner_nonce: str) -> str:
+    return f".artifact-claim-{owner_nonce}-{secrets.token_hex(16)}"
+
+
+def _claim_entry(
+    parent_fd: int,
+    name: str,
+    expected,
+    *,
+    owner_nonce: str,
+    description: str,
+) -> str:
+    """Atomically quarantine a name, then prove the captured entry's identity."""
+    if not _valid_owner_nonce(owner_nonce):
+        raise ValueError("owner nonce must be 64 lowercase hexadecimal characters")
+    for _ in range(100):
+        claim_name = _claim_name(owner_nonce)
+        try:
+            _rename_noreplace(parent_fd, name, claim_name)
+        except FileExistsError:
+            continue
+        break
+    else:
+        raise FileExistsError("could not allocate a unique artifact claim name")
+    claimed = _entry_metadata(parent_fd, claim_name)
+    if _same_identity(claimed, expected):
+        return claim_name
+
+    try:
+        _rename_noreplace(parent_fd, claim_name, name)
+    except FileExistsError as restore_error:
+        raise ClaimIdentityError(
+            f"claimed {description} did not match its checked identity; "
+            f"original name {name!r} is occupied and quarantined entry "
+            f"{claim_name!r} was preserved"
+        ) from restore_error
+    except FileNotFoundError as restore_error:
+        raise ClaimIdentityError(
+            f"claimed {description} did not match its checked identity; "
+            f"quarantine {claim_name!r} changed again and original name "
+            f"{name!r} was left untouched"
+        ) from restore_error
+    raise ClaimIdentityError(
+        f"claimed {description} did not match its checked identity; "
+        f"captured entry was restored from {claim_name!r} to {name!r}"
+    )
+
+
+def _restore_claim(
+    parent_fd: int,
+    claim_name: str,
+    original_name: str,
+    *,
+    description: str,
+) -> None:
+    try:
+        _rename_noreplace(parent_fd, claim_name, original_name)
+    except FileExistsError as error:
+        raise RuntimeError(
+            f"could not restore {description}: original name {original_name!r} "
+            f"is occupied; preserved quarantine {claim_name!r}"
+        ) from error
+
+
+def _remove_claimed_directory(parent_fd: int, claim_name: str) -> None:
+    shutil.rmtree(_fd_child_path(parent_fd, claim_name))
+    os.fsync(parent_fd)
+
+
+def cleanup_owned_directory_at(
+    parent_fd: int,
+    name: str,
+    expected,
+    *,
+    owner_nonce: str,
+    description: str,
+) -> None:
+    """Claim and remove an invocation-owned directory under a pinned parent."""
+    claim_name = _claim_entry(
+        parent_fd,
+        name,
+        expected,
+        owner_nonce=owner_nonce,
+        description=description,
+    )
+    try:
+        _remove_claimed_directory(parent_fd, claim_name)
+    except BaseException:
+        if _entry_metadata(parent_fd, claim_name) is not None:
+            _restore_claim(
+                parent_fd,
+                claim_name,
+                name,
+                description=description,
+            )
+        raise
 
 
 class _BackupOwnerCreationError(RuntimeError):
-    def __init__(self, owner_metadata):
+    def __init__(self, owner_metadata, owner_nonce):
         super().__init__("could not create backup ownership sidecar")
         self.owner_metadata = owner_metadata
+        self.owner_nonce = owner_nonce
 
 
 def _create_backup_owner(
@@ -168,7 +319,10 @@ def _create_backup_owner(
     output_name: str,
     backup_name: str,
     backup_metadata,
+    owner_nonce: str,
 ):
+    if not _valid_owner_nonce(owner_nonce):
+        raise ValueError("owner nonce must be 64 lowercase hexadecimal characters")
     owner_name = _backup_owner_name(output_name)
     payload = (
         json.dumps(
@@ -176,8 +330,9 @@ def _create_backup_owner(
                 "backup_dev": backup_metadata.st_dev,
                 "backup_ino": backup_metadata.st_ino,
                 "backup_name": backup_name,
+                "owner_nonce": owner_nonce,
                 "output_name": output_name,
-                "version": 1,
+                "version": 2,
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -203,7 +358,7 @@ def _create_backup_owner(
         if descriptor is not None:
             os.close(descriptor)
             descriptor = None
-        raise _BackupOwnerCreationError(owner_metadata) from error
+        raise _BackupOwnerCreationError(owner_metadata, owner_nonce) from error
     finally:
         if descriptor is not None:
             os.close(descriptor)
@@ -254,16 +409,18 @@ def _read_backup_owner(
         "backup_dev",
         "backup_ino",
         "backup_name",
+        "owner_nonce",
         "output_name",
         "version",
     }
     if not isinstance(owner, dict) or set(owner) != expected_keys:
         raise RuntimeError("invalid backup ownership sidecar")
     if (
-        owner["version"] != 1
+        owner["version"] != 2
         or isinstance(owner["version"], bool)
         or owner["output_name"] != output_name
         or owner["backup_name"] != backup_name
+        or not _valid_owner_nonce(owner["owner_nonce"])
         or not isinstance(owner["backup_dev"], int)
         or isinstance(owner["backup_dev"], bool)
         or not isinstance(owner["backup_ino"], int)
@@ -275,20 +432,108 @@ def _read_backup_owner(
         or owner["backup_ino"] != backup_metadata.st_ino
     ):
         raise RuntimeError("backup ownership sidecar does not match backup inode")
-    return owner_metadata
+    return _BackupOwner(owner_metadata, owner["owner_nonce"])
 
 
-def _remove_backup_owner(parent_fd: int, output_name: str, owner_metadata) -> None:
-    _unlink_if_same(
+def _remove_backup_owner(
+    parent_fd: int,
+    output_name: str,
+    owner_metadata,
+    owner_nonce: str,
+) -> None:
+    owner_name = _backup_owner_name(output_name)
+    claim_name = _claim_entry(
         parent_fd,
-        _backup_owner_name(output_name),
+        owner_name,
         owner_metadata,
+        owner_nonce=owner_nonce,
+        description="backup ownership sidecar",
     )
-    os.fsync(parent_fd)
+    try:
+        os.unlink(claim_name, dir_fd=parent_fd)
+        os.fsync(parent_fd)
+    except BaseException:
+        if _entry_metadata(parent_fd, claim_name) is not None:
+            _restore_claim(
+                parent_fd,
+                claim_name,
+                owner_name,
+                description="backup ownership sidecar",
+            )
+        raise
 
 
 def _fd_child_path(parent_fd: int, name: str) -> Path:
     return Path("/proc/self/fd") / str(parent_fd) / name
+
+
+def _recover_owned_backup_at(
+    parent_fd: int,
+    *,
+    output_name: str,
+    backup_name: str,
+    backup_metadata,
+    owner: _BackupOwner,
+) -> None:
+    claim_name = _claim_entry(
+        parent_fd,
+        backup_name,
+        backup_metadata,
+        owner_nonce=owner.nonce,
+        description="backup",
+    )
+    try:
+        _rename_noreplace(parent_fd, claim_name, output_name)
+    except BaseException:
+        if _entry_metadata(parent_fd, claim_name) is not None:
+            _restore_claim(
+                parent_fd,
+                claim_name,
+                backup_name,
+                description="backup",
+            )
+        raise
+    try:
+        _remove_backup_owner(
+            parent_fd,
+            output_name,
+            owner.metadata,
+            owner.nonce,
+        )
+    except BaseException as error:
+        raise RuntimeError(
+            "owned backup was recovered but its ownership sidecar cleanup "
+            "failed; manual inspection is required"
+        ) from error
+
+
+def _cleanup_owned_backup_at(
+    parent_fd: int,
+    *,
+    output_name: str,
+    backup_name: str,
+    backup_metadata,
+    owner: _BackupOwner,
+) -> None:
+    cleanup_owned_directory_at(
+        parent_fd,
+        backup_name,
+        backup_metadata,
+        owner_nonce=owner.nonce,
+        description="backup",
+    )
+    try:
+        _remove_backup_owner(
+            parent_fd,
+            output_name,
+            owner.metadata,
+            owner.nonce,
+        )
+    except BaseException as error:
+        raise RuntimeError(
+            "backup was removed but its ownership sidecar cleanup failed; "
+            "manual inspection is required"
+        ) from error
 
 
 def atomic_replace_directory_at(
@@ -299,8 +544,9 @@ def atomic_replace_directory_at(
     *,
     backup_display_path: Path | None = None,
     expected_staged_identity: tuple[int, int] | None = None,
+    staged_owner_nonce: str | None = None,
 ) -> AtomicReplaceResult:
-    """Install sibling directory entries relative to one pinned parent inode."""
+    """Install sibling entries relative to a pinned parent with claimed names."""
     staged_name = _component_name(staged_name, "staged")
     output_name = _component_name(output_name, "output")
     if staged_name == output_name:
@@ -313,10 +559,17 @@ def atomic_replace_directory_at(
         staged_metadata.st_ino,
     ) != expected_staged_identity:
         raise RuntimeError("staging directory identity changed before installation")
+    if staged_owner_nonce is None:
+        staged_owner_nonce = _new_owner_nonce()
+    if not _valid_owner_nonce(staged_owner_nonce):
+        raise ValueError("owner nonce must be 64 lowercase hexadecimal characters")
 
     backup_name = f".{output_name}.backup"
     backup_path = backup_display_path or _fd_child_path(parent_fd, backup_name)
-    output_exists = _directory_entry_exists(parent_fd, output_name, "output")
+    output_metadata = _entry_metadata(parent_fd, output_name)
+    if output_metadata is not None and not stat.S_ISDIR(output_metadata.st_mode):
+        raise ValueError(f"output must be a directory, not a link: {output_name}")
+    output_exists = output_metadata is not None
     backup_metadata = _entry_metadata(parent_fd, backup_name)
     owner_metadata = _entry_metadata(parent_fd, _backup_owner_name(output_name))
     if backup_metadata is None and owner_metadata is not None:
@@ -326,7 +579,7 @@ def atomic_replace_directory_at(
             raise ValueError(
                 f"backup must be a directory, not a link: {backup_name}"
             )
-        owner_metadata = _read_backup_owner(
+        owner = _read_backup_owner(
             parent_fd,
             output_name,
             backup_name,
@@ -338,51 +591,72 @@ def atomic_replace_directory_at(
     if backup_metadata is not None:
         if output_exists:
             try:
-                shutil.rmtree(_fd_child_path(parent_fd, backup_name))
-            except Exception as error:
+                _cleanup_owned_backup_at(
+                    parent_fd,
+                    output_name=output_name,
+                    backup_name=backup_name,
+                    backup_metadata=backup_metadata,
+                    owner=owner,
+                )
+            except ClaimIdentityError:
+                raise
+            except BaseException as error:
                 raise RuntimeError(
                     f"previous committed backup cleanup is still pending: {backup_path}"
                 ) from error
-            try:
-                _remove_backup_owner(parent_fd, output_name, owner_metadata)
-            except BaseException as error:
-                raise RuntimeError(
-                    "backup was removed but its ownership sidecar cleanup failed; "
-                    "manual inspection is required"
-                ) from error
         else:
-            os.rename(
-                backup_name,
-                output_name,
-                src_dir_fd=parent_fd,
-                dst_dir_fd=parent_fd,
+            _recover_owned_backup_at(
+                parent_fd,
+                output_name=output_name,
+                backup_name=backup_name,
+                backup_metadata=backup_metadata,
+                owner=owner,
             )
-            try:
-                _remove_backup_owner(parent_fd, output_name, owner_metadata)
-            except BaseException as error:
-                raise RuntimeError(
-                    "owned backup was recovered but its ownership sidecar cleanup "
-                    "failed; manual inspection is required"
-                ) from error
             output_exists = True
+            output_metadata = _entry_metadata(parent_fd, output_name)
             if not rebuild:
                 raise FileExistsError(f"recovered output already exists: {output_name}")
 
     if not output_exists:
-        os.rename(
+        stage_claim = _claim_entry(
+            parent_fd,
             staged_name,
-            output_name,
-            src_dir_fd=parent_fd,
-            dst_dir_fd=parent_fd,
+            staged_metadata,
+            owner_nonce=staged_owner_nonce,
+            description="staging directory",
         )
+        try:
+            _rename_noreplace(parent_fd, stage_claim, output_name)
+        except BaseException:
+            if _entry_metadata(parent_fd, stage_claim) is not None:
+                _restore_claim(
+                    parent_fd,
+                    stage_claim,
+                    staged_name,
+                    description="staging directory",
+                )
+            raise
         return AtomicReplaceResult(True, False, None)
 
-    os.rename(
+    owner_nonce = _new_owner_nonce()
+    output_claim = _claim_entry(
+        parent_fd,
         output_name,
-        backup_name,
-        src_dir_fd=parent_fd,
-        dst_dir_fd=parent_fd,
+        output_metadata,
+        owner_nonce=owner_nonce,
+        description="output directory",
     )
+    try:
+        _rename_noreplace(parent_fd, output_claim, backup_name)
+    except BaseException:
+        if _entry_metadata(parent_fd, output_claim) is not None:
+            _restore_claim(
+                parent_fd,
+                output_claim,
+                output_name,
+                description="output directory",
+            )
+        raise
     backup_metadata = os.stat(
         backup_name,
         dir_fd=parent_fd,
@@ -394,20 +668,34 @@ def atomic_replace_directory_at(
             output_name,
             backup_name,
             backup_metadata,
+            owner_nonce,
         )
     except _BackupOwnerCreationError as error:
-        os.rename(
+        backup_claim = _claim_entry(
+            parent_fd,
             backup_name,
-            output_name,
-            src_dir_fd=parent_fd,
-            dst_dir_fd=parent_fd,
+            backup_metadata,
+            owner_nonce=error.owner_nonce,
+            description="backup",
         )
+        try:
+            _rename_noreplace(parent_fd, backup_claim, output_name)
+        except BaseException:
+            if _entry_metadata(parent_fd, backup_claim) is not None:
+                _restore_claim(
+                    parent_fd,
+                    backup_claim,
+                    backup_name,
+                    description="backup",
+                )
+            raise
         if error.owner_metadata is not None:
             try:
                 _remove_backup_owner(
                     parent_fd,
                     output_name,
                     error.owner_metadata,
+                    error.owner_nonce,
                 )
             except BaseException as cleanup_error:
                 raise RuntimeError(
@@ -417,31 +705,52 @@ def atomic_replace_directory_at(
         if error.__cause__ is not None:
             raise error.__cause__
         raise
+    owner = _BackupOwner(owner_metadata, owner_nonce)
     try:
-        os.rename(
+        stage_claim = _claim_entry(
+            parent_fd,
             staged_name,
-            output_name,
-            src_dir_fd=parent_fd,
-            dst_dir_fd=parent_fd,
+            staged_metadata,
+            owner_nonce=staged_owner_nonce,
+            description="staging directory",
         )
     except BaseException:
-        os.rename(
-            backup_name,
-            output_name,
-            src_dir_fd=parent_fd,
-            dst_dir_fd=parent_fd,
+        _recover_owned_backup_at(
+            parent_fd,
+            output_name=output_name,
+            backup_name=backup_name,
+            backup_metadata=backup_metadata,
+            owner=owner,
         )
-        try:
-            _remove_backup_owner(parent_fd, output_name, owner_metadata)
-        except BaseException as cleanup_error:
-            raise RuntimeError(
-                "old output was restored but its ownership sidecar cleanup failed; "
-                "manual inspection is required"
-            ) from cleanup_error
         raise
     try:
-        shutil.rmtree(_fd_child_path(parent_fd, backup_name))
-        _remove_backup_owner(parent_fd, output_name, owner_metadata)
+        _rename_noreplace(parent_fd, stage_claim, output_name)
+    except BaseException:
+        try:
+            if _entry_metadata(parent_fd, stage_claim) is not None:
+                _restore_claim(
+                    parent_fd,
+                    stage_claim,
+                    staged_name,
+                    description="staging directory",
+                )
+        finally:
+            _recover_owned_backup_at(
+                parent_fd,
+                output_name=output_name,
+                backup_name=backup_name,
+                backup_metadata=backup_metadata,
+                owner=owner,
+            )
+        raise
+    try:
+        _cleanup_owned_backup_at(
+            parent_fd,
+            output_name=output_name,
+            backup_name=backup_name,
+            backup_metadata=backup_metadata,
+            owner=owner,
+        )
     except BaseException:
         return AtomicReplaceResult(True, True, backup_path)
     return AtomicReplaceResult(True, False, None)
@@ -454,8 +763,12 @@ def atomic_replace_directory(staged, output, rebuild):
     and propagate. After that rename, the new output is committed: failure to
     remove the exact old ``.backup`` is returned as cleanup-pending success.
     A later rebuild clears such a stale backup only when its persistent sibling
-    ownership sidecar still matches the backup device and inode. Ambiguous crash
-    states are left untouched for explicit inspection.
+    ownership sidecar still matches the backup device, inode, exact names, and
+    random owner nonce. Destructive operations first move the checked entry to
+    a nonce-bound, no-overwrite claim name. Ambiguous crash states are left
+    untouched for explicit inspection. As documented at module level, nonces
+    prevent accidental lineage collisions but cannot authenticate against code
+    running with the same filesystem credentials.
     """
     staged_path, output_path = _validate_sibling_directories(staged, output)
     flags = os.O_RDONLY

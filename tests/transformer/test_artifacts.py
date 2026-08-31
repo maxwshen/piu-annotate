@@ -1,6 +1,8 @@
 from datetime import date
 import json
 from pathlib import Path
+import re
+import stat
 
 import pandas as pd
 import pytest
@@ -103,6 +105,45 @@ def test_atomic_replace_directory_installs_staged_directory_and_removes_backup(t
     assert sorted(path.name for path in tmp_path.iterdir()) == ["output"]
 
 
+def test_rebuild_fsyncs_every_claim_install_and_cleanup_state_change(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    parent_identity = (tmp_path.stat().st_dev, tmp_path.stat().st_ino)
+    events = []
+    original_fsync = artifacts.os.fsync
+
+    def record_fsync(descriptor):
+        metadata = artifacts.os.fstat(descriptor)
+        if stat.S_ISREG(metadata.st_mode):
+            events.append("sidecar")
+        elif (metadata.st_dev, metadata.st_ino) == parent_identity:
+            events.append("parent")
+        original_fsync(descriptor)
+
+    monkeypatch.setattr(artifacts.os, "fsync", record_fsync)
+
+    atomic_replace_directory(staged, output, rebuild=True)
+
+    assert events == [
+        "parent",  # output -> output claim
+        "parent",  # output claim -> backup
+        "sidecar",
+        "parent",  # durable sidecar creation
+        "parent",  # stage -> stage claim
+        "parent",  # stage claim -> output (commit)
+        "parent",  # backup -> backup cleanup claim
+        "parent",  # backup cleanup removal
+        "parent",  # owner sidecar -> cleanup claim
+        "parent",  # owner sidecar unlink
+    ]
+
+
 def test_atomic_replace_cleanup_failure_is_committed_with_recoverable_backup(
     tmp_path, monkeypatch
 ):
@@ -119,7 +160,7 @@ def test_atomic_replace_cleanup_failure_is_committed_with_recoverable_backup(
 
     def fail_first_backup_cleanup(path, *args, **kwargs):
         nonlocal failed
-        if Path(path).name == backup.name and not failed:
+        if Path(path).name.startswith(".artifact-claim-") and not failed:
             failed = True
             raise KeyboardInterrupt("injected committed cleanup interruption")
         return original_rmtree(path, *args, **kwargs)
@@ -135,12 +176,14 @@ def test_atomic_replace_cleanup_failure_is_committed_with_recoverable_backup(
     assert (backup / "old.txt").read_text() == "old"
     owner_metadata = json.loads(owner.read_text(encoding="utf-8"))
     backup_stat = backup.stat()
+    owner_nonce = owner_metadata.pop("owner_nonce")
+    assert re.fullmatch(r"[0-9a-f]{64}", owner_nonce)
     assert owner_metadata == {
         "backup_dev": backup_stat.st_dev,
         "backup_ino": backup_stat.st_ino,
         "backup_name": ".output.backup",
         "output_name": "output",
-        "version": 1,
+        "version": 2,
     }
 
     next_staged = tmp_path / "next-staged"
@@ -170,7 +213,7 @@ def test_atomic_replace_recovers_only_an_owned_backup_when_output_is_absent(
     original_rmtree = artifacts.shutil.rmtree
 
     def preserve_backup(path, *args, **kwargs):
-        if Path(path).name == backup.name:
+        if Path(path).name.startswith(".artifact-claim-"):
             raise OSError("injected committed cleanup failure")
         return original_rmtree(path, *args, **kwargs)
 
@@ -270,18 +313,18 @@ def test_sidecar_creation_failure_preserves_evidence_until_backup_recovery(
     output.mkdir()
     (staged / "new.txt").write_text("new")
     (output / "old.txt").write_text("old")
-    original_rename = artifacts.os.rename
+    original_rename = artifacts._rename_noreplace
 
     def fail_sidecar_write(descriptor, payload):
         raise OSError("injected sidecar write failure")
 
-    def fail_backup_recovery(source, target, *args, **kwargs):
-        if Path(source).name == backup.name and Path(target).name == output.name:
+    def fail_backup_recovery(parent_fd, source, target):
+        if source.startswith(".artifact-claim-") and target == output.name:
             raise OSError("injected backup recovery failure")
-        return original_rename(source, target, *args, **kwargs)
+        return original_rename(parent_fd, source, target)
 
     monkeypatch.setattr(artifacts, "_write_all", fail_sidecar_write)
-    monkeypatch.setattr(artifacts.os, "rename", fail_backup_recovery)
+    monkeypatch.setattr(artifacts, "_rename_noreplace", fail_backup_recovery)
 
     with pytest.raises(OSError, match="injected backup recovery failure"):
         atomic_replace_directory(staged, output, rebuild=True)
@@ -342,8 +385,9 @@ def test_atomic_replace_refuses_backup_owner_inode_mismatch(tmp_path):
                 "backup_dev": backup_stat.st_dev,
                 "backup_ino": backup_stat.st_ino + 1,
                 "backup_name": ".output.backup",
+                "owner_nonce": "a" * 64,
                 "output_name": "output",
-                "version": 1,
+                "version": 2,
             },
             sort_keys=True,
         )
@@ -379,8 +423,9 @@ def test_atomic_replace_never_follows_a_backup_symlink(tmp_path):
                 "backup_dev": outside_stat.st_dev,
                 "backup_ino": outside_stat.st_ino,
                 "backup_name": ".output.backup",
+                "owner_nonce": "a" * 64,
                 "output_name": "output",
-                "version": 1,
+                "version": 2,
             },
             sort_keys=True,
         )
@@ -407,14 +452,18 @@ def test_atomic_replace_directory_restores_output_when_install_rename_fails(
     output.mkdir()
     (staged / "new.txt").write_text("new")
     (output / "old.txt").write_text("old")
-    original_rename = artifacts.os.rename
+    original_rename = artifacts._rename_noreplace
 
-    def fail_only_staged_install(source, target, *args, **kwargs):
-        if Path(source).name == staged.name and Path(target).name == output.name:
+    def fail_only_staged_install(parent_fd, source, target):
+        if (
+            source.startswith(".artifact-claim-")
+            and target == output.name
+            and (tmp_path / source / "new.txt").is_file()
+        ):
             raise OSError("injected staged install failure")
-        return original_rename(source, target, *args, **kwargs)
+        return original_rename(parent_fd, source, target)
 
-    monkeypatch.setattr(artifacts.os, "rename", fail_only_staged_install)
+    monkeypatch.setattr(artifacts, "_rename_noreplace", fail_only_staged_install)
 
     with pytest.raises(OSError, match="injected staged install failure"):
         atomic_replace_directory(staged, output, rebuild=True)
@@ -423,6 +472,294 @@ def test_atomic_replace_directory_restores_output_when_install_rename_fails(
     assert (output / "old.txt").read_text() == "old"
     assert not backup.exists()
     assert sorted(path.name for path in tmp_path.iterdir()) == ["output", "staged"]
+
+
+def test_stage_claim_refuses_a_foreign_swap_before_atomic_claim(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    stolen = tmp_path / "owned-stolen"
+    foreign = tmp_path / "foreign"
+    output = tmp_path / "output"
+    staged.mkdir()
+    foreign.mkdir()
+    (staged / "owned.txt").write_text("owned")
+    (foreign / "foreign.txt").write_text("foreign")
+    original_claim = artifacts._rename_noreplace
+    injected = False
+
+    def swap_before_claim(parent_fd, source, target):
+        nonlocal injected
+        if Path(source).name == staged.name and not injected:
+            injected = True
+            assert re.fullmatch(
+                r"\.artifact-claim-[0-9a-f]{64}-[0-9a-f]{32}", target
+            )
+            artifacts.os.rename(staged, stolen)
+            artifacts.os.rename(foreign, staged)
+        return original_claim(parent_fd, source, target)
+
+    monkeypatch.setattr(artifacts, "_rename_noreplace", swap_before_claim)
+
+    with pytest.raises(RuntimeError, match="claimed staging.*identity"):
+        atomic_replace_directory(staged, output, rebuild=False)
+
+    assert not output.exists()
+    assert (staged / "foreign.txt").read_text() == "foreign"
+    assert (stolen / "owned.txt").read_text() == "owned"
+    assert not list(tmp_path.glob(".artifact-claim-*"))
+
+
+def test_stage_claim_refuses_a_foreign_swap_after_atomic_claim(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    stolen_claim = tmp_path / "owned-claimed"
+    foreign = tmp_path / "foreign"
+    output = tmp_path / "output"
+    staged.mkdir()
+    foreign.mkdir()
+    (staged / "owned.txt").write_text("owned")
+    (foreign / "foreign.txt").write_text("foreign")
+    original_stat = artifacts.os.stat
+    injected = False
+    captured = {}
+
+    def swap_claim_before_identity_check(path, *args, **kwargs):
+        nonlocal injected
+        name = Path(path).name
+        if name.startswith(".artifact-claim-") and not injected:
+            injected = True
+            claim = tmp_path / name
+            claim.rename(stolen_claim)
+            foreign.rename(claim)
+            staged.mkdir()
+            (staged / "occupied.txt").write_text("occupied")
+            captured["claim"] = claim
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts.os, "stat", swap_claim_before_identity_check)
+
+    with pytest.raises(RuntimeError, match="claimed staging.*identity"):
+        atomic_replace_directory(staged, output, rebuild=False)
+
+    assert not output.exists()
+    assert (staged / "occupied.txt").read_text() == "occupied"
+    assert (captured["claim"] / "foreign.txt").read_text() == "foreign"
+    assert (stolen_claim / "owned.txt").read_text() == "owned"
+    assert list(tmp_path.glob(".artifact-claim-*")) == [captured["claim"]]
+
+
+def test_owned_backup_cleanup_refuses_a_foreign_swap_before_claim(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    original_rmtree = artifacts.shutil.rmtree
+
+    def preserve_backup(path, *args, **kwargs):
+        if Path(path).name.startswith(".artifact-claim-"):
+            raise OSError("injected committed cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.shutil, "rmtree", preserve_backup)
+        result = atomic_replace_directory(staged, output, rebuild=True)
+    assert result.cleanup_pending is True
+    assert owner.is_file()
+
+    owned_stolen = tmp_path / "owned-backup-stolen"
+    foreign = tmp_path / "foreign-backup"
+    foreign.mkdir()
+    (foreign / "foreign.txt").write_text("foreign")
+    retry = tmp_path / "retry"
+    retry.mkdir()
+    (retry / "retry.txt").write_text("retry")
+    original_claim = artifacts._rename_noreplace
+    injected = False
+
+    def swap_backup_before_claim(parent_fd, source, target):
+        nonlocal injected
+        if Path(source).name == backup.name and not injected:
+            injected = True
+            artifacts.os.rename(backup, owned_stolen)
+            artifacts.os.rename(foreign, backup)
+        return original_claim(parent_fd, source, target)
+
+    monkeypatch.setattr(artifacts, "_rename_noreplace", swap_backup_before_claim)
+
+    with pytest.raises(RuntimeError, match="claimed backup.*identity"):
+        atomic_replace_directory(retry, output, rebuild=True)
+
+    assert (output / "new.txt").read_text() == "new"
+    assert (retry / "retry.txt").read_text() == "retry"
+    assert (backup / "foreign.txt").read_text() == "foreign"
+    assert (owned_stolen / "old.txt").read_text() == "old"
+    assert owner.is_file()
+
+
+def test_owned_backup_cleanup_refuses_a_foreign_swap_after_claim(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    original_rmtree = artifacts.shutil.rmtree
+
+    def preserve_backup(path, *args, **kwargs):
+        if Path(path).name.startswith(".artifact-claim-"):
+            raise OSError("injected committed cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.shutil, "rmtree", preserve_backup)
+        result = atomic_replace_directory(staged, output, rebuild=True)
+    assert result.cleanup_pending is True
+
+    owned_claim = tmp_path / "owned-backup-claimed"
+    foreign = tmp_path / "foreign-backup"
+    foreign.mkdir()
+    (foreign / "foreign.txt").write_text("foreign")
+    retry = tmp_path / "retry"
+    retry.mkdir()
+    (retry / "retry.txt").write_text("retry")
+    original_stat = artifacts.os.stat
+    injected = False
+
+    def swap_backup_claim_before_identity_check(path, *args, **kwargs):
+        nonlocal injected
+        name = Path(path).name
+        if name.startswith(".artifact-claim-") and not injected:
+            injected = True
+            claim = tmp_path / name
+            claim.rename(owned_claim)
+            foreign.rename(claim)
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        artifacts.os, "stat", swap_backup_claim_before_identity_check
+    )
+
+    with pytest.raises(RuntimeError, match="claimed backup.*identity"):
+        atomic_replace_directory(retry, output, rebuild=True)
+
+    assert (output / "new.txt").read_text() == "new"
+    assert (retry / "retry.txt").read_text() == "retry"
+    assert (backup / "foreign.txt").read_text() == "foreign"
+    assert (owned_claim / "old.txt").read_text() == "old"
+    assert owner.is_file()
+
+
+def test_owned_backup_recovery_refuses_a_foreign_swap_before_claim(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    original_rmtree = artifacts.shutil.rmtree
+
+    def preserve_backup(path, *args, **kwargs):
+        if Path(path).name.startswith(".artifact-claim-"):
+            raise OSError("injected committed cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.shutil, "rmtree", preserve_backup)
+        result = atomic_replace_directory(staged, output, rebuild=True)
+    assert result.cleanup_pending is True
+    original_rmtree(output)
+
+    owned_stolen = tmp_path / "owned-backup-stolen"
+    foreign = tmp_path / "foreign-backup"
+    foreign.mkdir()
+    (foreign / "foreign.txt").write_text("foreign")
+    retry = tmp_path / "retry"
+    retry.mkdir()
+    (retry / "retry.txt").write_text("retry")
+    original_claim = artifacts._rename_noreplace
+    injected = False
+
+    def swap_backup_before_recovery_claim(parent_fd, source, target):
+        nonlocal injected
+        if source == backup.name and not injected:
+            injected = True
+            artifacts.os.rename(backup, owned_stolen)
+            artifacts.os.rename(foreign, backup)
+        return original_claim(parent_fd, source, target)
+
+    monkeypatch.setattr(
+        artifacts, "_rename_noreplace", swap_backup_before_recovery_claim
+    )
+
+    with pytest.raises(RuntimeError, match="claimed backup.*identity"):
+        atomic_replace_directory(retry, output, rebuild=False)
+
+    assert not output.exists()
+    assert (retry / "retry.txt").read_text() == "retry"
+    assert (backup / "foreign.txt").read_text() == "foreign"
+    assert (owned_stolen / "old.txt").read_text() == "old"
+    assert owner.is_file()
+
+
+def test_current_postcommit_cleanup_never_deletes_a_swapped_backup(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    owned_stolen = tmp_path / "owned-backup-stolen"
+    foreign = tmp_path / "foreign-backup"
+    staged.mkdir()
+    output.mkdir()
+    foreign.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    (foreign / "foreign.txt").write_text("foreign")
+    original_claim = artifacts._rename_noreplace
+    injected = False
+
+    def swap_current_backup_before_claim(parent_fd, source, target):
+        nonlocal injected
+        if source == backup.name and not injected:
+            injected = True
+            owner_nonce = json.loads(owner.read_text(encoding="utf-8"))[
+                "owner_nonce"
+            ]
+            assert target.startswith(f".artifact-claim-{owner_nonce}-")
+            artifacts.os.rename(backup, owned_stolen)
+            artifacts.os.rename(foreign, backup)
+        return original_claim(parent_fd, source, target)
+
+    monkeypatch.setattr(
+        artifacts, "_rename_noreplace", swap_current_backup_before_claim
+    )
+
+    result = atomic_replace_directory(staged, output, rebuild=True)
+
+    assert result.committed is True
+    assert result.cleanup_pending is True
+    assert (output / "new.txt").read_text() == "new"
+    assert (backup / "foreign.txt").read_text() == "foreign"
+    assert (owned_stolen / "old.txt").read_text() == "old"
+    assert owner.is_file()
+    assert not list(tmp_path.glob(".artifact-claim-*"))
 
 
 def test_atomic_replace_directory_rejects_a_root_output(tmp_path):
