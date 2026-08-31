@@ -1,9 +1,9 @@
 import hashlib
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 import numpy as np
 import pandas as pd
@@ -74,6 +74,23 @@ def built_dataset(tmp_path):
     output = tmp_path / "dataset-v1"
     build_canonical_dataset(DatasetBuildConfig(source, output))
     return output
+
+
+@pytest.fixture
+def isolated_output_repository(tmp_path, monkeypatch):
+    import piu_annotate.transformer.baseline as baseline
+
+    monkeypatch.setattr(baseline, "_repository_root", lambda: tmp_path.resolve())
+    return tmp_path
+
+
+@pytest.fixture
+def repository_model_output():
+    repository = Path(__file__).resolve().parents[2]
+    with tempfile.TemporaryDirectory(
+        prefix=".test-clean-lgbm-", dir=repository / "artifacts"
+    ) as directory:
+        yield Path(directory) / "nested" / "models" / "limbuse-clean-v1"
 
 
 def _canonical_chart(dataset_root, chart_id):
@@ -286,10 +303,10 @@ def _install_lgb_spy(monkeypatch):
 
 
 def test_training_call_is_unchanged_and_two_modes_write_portable_eight_model_suite(
-    built_dataset, tmp_path, monkeypatch
+    built_dataset, isolated_output_repository, monkeypatch
 ):
     train_calls = _install_lgb_spy(monkeypatch)
-    output = tmp_path / "models" / "limbuse-clean-v1"
+    output = isolated_output_repository / "models" / "limbuse-clean-v1"
 
     train_clean_suite(built_dataset, output, "singles")
     result = train_clean_suite(built_dataset, output, "doubles")
@@ -363,18 +380,19 @@ def test_training_call_is_unchanged_and_two_modes_write_portable_eight_model_sui
 
 
 def test_generated_config_loads_existing_model_suite_from_repository_cwd(
-    built_dataset, tmp_path, monkeypatch
+    built_dataset, repository_model_output, monkeypatch
 ):
     _install_lgb_spy(monkeypatch)
-    output = tmp_path / "nested" / "models" / "limbuse-clean-v1"
+    output = repository_model_output
     train_clean_suite(built_dataset, output, "singles")
     train_clean_suite(built_dataset, output, "doubles")
     config_path = output / "model-config.yaml"
     repository = Path(__file__).resolve().parents[2]
     config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
-    assert config["model.dir"] == Path(
-        os.path.relpath(output.resolve(), repository.resolve())
+    assert config["model.dir"] == output.resolve().relative_to(
+        repository.resolve()
     ).as_posix()
+    assert ".." not in Path(config["model.dir"]).parts
 
     script = """
 import json
@@ -413,11 +431,32 @@ print(json.dumps(sorted(loaded)))
     )
 
 
-def test_training_refuses_mode_overwrite_before_training_and_failed_rebuild_is_atomic(
+def test_external_output_is_rejected_before_lock_staging_or_training(
     built_dataset, tmp_path, monkeypatch
 ):
     train_calls = _install_lgb_spy(monkeypatch)
-    output = tmp_path / "models"
+    output = tmp_path / "external" / "models"
+    lock = output.with_name(f".{output.name}.lock")
+    staged = output.with_name(f"{output.name}.staging")
+
+    with pytest.raises(
+        ValueError, match="output root must resolve strictly below repository root"
+    ):
+        train_clean_suite(built_dataset, output, "singles")
+
+    assert train_calls == []
+    assert _DatasetSpy.calls == []
+    assert not output.parent.exists()
+    assert not output.exists()
+    assert not lock.exists()
+    assert not staged.exists()
+
+
+def test_training_refuses_mode_overwrite_before_training_and_failed_rebuild_is_atomic(
+    built_dataset, isolated_output_repository, monkeypatch
+):
+    train_calls = _install_lgb_spy(monkeypatch)
+    output = isolated_output_repository / "models"
     train_clean_suite(built_dataset, output, "singles")
     before = {
         path.relative_to(output).as_posix(): path.read_bytes()
@@ -451,10 +490,10 @@ def test_training_refuses_mode_overwrite_before_training_and_failed_rebuild_is_a
 
 
 def test_partial_copy_failure_cleans_staging_preserves_output_and_allows_retry(
-    built_dataset, tmp_path, monkeypatch
+    built_dataset, isolated_output_repository, monkeypatch
 ):
     _install_lgb_spy(monkeypatch)
-    output = tmp_path / "models"
+    output = isolated_output_repository / "models"
     train_clean_suite(built_dataset, output, "singles")
     before = {
         path.relative_to(output).as_posix(): path.read_bytes()

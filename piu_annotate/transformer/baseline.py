@@ -271,9 +271,21 @@ def _repository_root() -> Path:
 
 
 def _repository_relative(path: Path) -> str:
-    return Path(
-        os.path.relpath(path.resolve(), start=_repository_root())
-    ).as_posix()
+    repository = _repository_root()
+    resolved = path.resolve()
+    try:
+        relative = resolved.relative_to(repository)
+    except ValueError as error:
+        raise ValueError(
+            "output root must resolve strictly below repository root "
+            f"{repository}: {resolved}"
+        ) from error
+    if relative == Path("."):
+        raise ValueError(
+            "output root must resolve strictly below repository root "
+            f"{repository}: {resolved}"
+        )
+    return relative.as_posix()
 
 
 def _git_revision() -> str:
@@ -373,6 +385,7 @@ def train_clean_suite(
     output = Path(output_root).absolute()
     if not dataset.is_dir():
         raise FileNotFoundError(f"dataset root is not a directory: {dataset}")
+    _repository_relative(output)
     output.parent.mkdir(parents=True, exist_ok=True)
 
     with _output_lock(output):
