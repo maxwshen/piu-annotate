@@ -1,8 +1,11 @@
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
+import piu_annotate.transformer as transformer
+from piu_annotate.transformer import artifacts
 from piu_annotate.transformer.artifacts import (
     annotation_hash,
     atomic_replace_directory,
@@ -32,6 +35,19 @@ def test_choose_canonical_uses_newest_revision(write_chart):
     new = write_chart("101824/chart.csv")
 
     assert choose_canonical([new, old]) == new
+
+
+def test_choose_canonical_breaks_equal_revision_dates_by_path_string(write_chart):
+    first = write_chart("101824/a.csv")
+    last = write_chart("101824/z.csv")
+
+    assert choose_canonical([first, last]) == last
+
+
+def test_transformer_package_reexports_artifact_api():
+    assert transformer.MaskedLabel is artifacts.MaskedLabel
+    assert transformer.atomic_replace_directory is artifacts.atomic_replace_directory
+    assert transformer.chart_input_hash is artifacts.chart_input_hash
 
 
 def test_source_revision_date_treats_manual_export_as_september_sixth(write_chart):
@@ -84,6 +100,34 @@ def test_atomic_replace_directory_installs_staged_directory_and_removes_backup(t
     assert (output / "new.txt").read_text() == "new"
     assert not (output / "old.txt").exists()
     assert sorted(path.name for path in tmp_path.iterdir()) == ["output"]
+
+
+def test_atomic_replace_directory_restores_output_when_install_rename_fails(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    original_rename = Path.rename
+
+    def fail_only_staged_install(self, target):
+        if self == staged and Path(target) == output:
+            raise OSError("injected staged install failure")
+        return original_rename(self, target)
+
+    monkeypatch.setattr(Path, "rename", fail_only_staged_install)
+
+    with pytest.raises(OSError, match="injected staged install failure"):
+        atomic_replace_directory(staged, output, rebuild=True)
+
+    assert (staged / "new.txt").read_text() == "new"
+    assert (output / "old.txt").read_text() == "old"
+    assert not backup.exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["output", "staged"]
 
 
 def test_atomic_replace_directory_rejects_a_root_output(tmp_path):
