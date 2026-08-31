@@ -31,6 +31,12 @@ from .dataset import (
     fit_normalization,
     load_manifest,
 )
+from .model import (
+    LeakFreeLabelContext,
+    LimbTransformer,
+    LimbTransformerConfig,
+    LimbTransformerOutput,
+)
 
 __all__ = [
     "MaskedLabel",
@@ -62,4 +68,8 @@ __all__ = [
     "dataset_checksum",
     "fit_normalization",
     "load_manifest",
+    "LeakFreeLabelContext",
+    "LimbTransformer",
+    "LimbTransformerConfig",
+    "LimbTransformerOutput",
 ]
