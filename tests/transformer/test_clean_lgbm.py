@@ -1,6 +1,9 @@
 import hashlib
 import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 
 import numpy as np
 import pandas as pd
@@ -135,11 +138,12 @@ def test_split_rejects_manifest_chart_that_resolves_outside_dataset_root(
         build_lgbm_split(built_dataset, "train", "singles", "arrows_to_limb")
 
 
+@pytest.mark.parametrize("mode", ("singles", "doubles"))
 @pytest.mark.parametrize("task", LGBM_TASKS)
 def test_split_features_and_names_match_current_featurizer_exactly(
-    built_dataset, task
+    built_dataset, mode, task
 ):
-    split = build_lgbm_split(built_dataset, "train", "singles", task)
+    split = build_lgbm_split(built_dataset, "train", mode, task)
     chart_id = sorted(set(split.chart_ids))[0]
     chart = _canonical_chart(built_dataset, chart_id)
     featurizer = ChartStructFeaturizer(chart)
@@ -164,6 +168,18 @@ def test_split_features_and_names_match_current_featurizer_exactly(
         == len(split.chart_ids)
         == len(split.arrow_indices)
     )
+
+
+@pytest.mark.parametrize("task", ("arrows_to_limb", "arrowlimbs_to_limb"))
+def test_direct_limb_tasks_keep_literal_left_and_right_targets(
+    built_dataset, task
+):
+    split = build_lgbm_split(built_dataset, "train", "singles", task)
+    chart_id = sorted(set(split.chart_ids))[0]
+    chart_mask = split.chart_ids == chart_id
+
+    assert split.arrow_indices[chart_mask].tolist() == [0, 2, 3]
+    assert split.labels[chart_mask].tolist() == [0, 1, 1]
 
 
 def test_match_tasks_drop_unknown_transitions_and_keep_false_chart_boundaries(
@@ -201,6 +217,38 @@ def test_split_rejects_empty_eligible_target_set_with_task_context(tmp_path):
         match="no eligible rows.*split train.*mode singles.*task arrows_to_limb",
     ):
         build_lgbm_split(output, "train", "singles", "arrows_to_limb")
+
+
+def test_arrow_indices_are_prediction_coordinates_for_multi_arrow_rows(tmp_path):
+    source = tmp_path / "source"
+    path = source / "101824" / "multi_S10_ARCADE.csv"
+    path.parent.mkdir(parents=True)
+    metadata = json.dumps(
+        {"TITLE": "Multi", "ARTIST": "Artist", "METER": "10"}
+    )
+    pd.DataFrame(
+        {
+            "Time": [1.0, 2.0],
+            "Beat": [1.0, 2.0],
+            "Line": ["`11000", "`00100"],
+            "Line with active holds": ["`11000", "`00100"],
+            "Limb annotation": ["lr", "r"],
+            "Metadata": [metadata, ""],
+        }
+    ).to_csv(path, index=False)
+    output = tmp_path / "dataset-v1"
+    build_canonical_dataset(DatasetBuildConfig(source, output))
+
+    split = build_lgbm_split(output, "train", "singles", "arrows_to_limb")
+    chart = _canonical_chart(output, split.chart_ids[0])
+
+    assert [coordinate.row_idx for coordinate in chart.get_prediction_coordinates()] == [
+        0,
+        0,
+        1,
+    ]
+    assert split.arrow_indices.tolist() == [0, 1, 2]
+    assert split.labels.tolist() == [0, 1, 1]
 
 
 class _DatasetSpy:
@@ -288,10 +336,9 @@ def test_training_call_is_unchanged_and_two_modes_write_portable_eight_model_sui
         },
     }
     assert config["model"] == "lightgbm"
-    assert config["model.dir"] == "."
+    assert not Path(config["model.dir"]).is_absolute()
     assert set(config.values()) >= expected_names
     serialized_config = (output / "model-config.yaml").read_text(encoding="utf-8")
-    assert str(output.resolve()) not in serialized_config
     assert str(built_dataset.resolve()) not in serialized_config
 
     metadata = json.loads((output / "training-metadata.json").read_text(encoding="utf-8"))
@@ -313,6 +360,57 @@ def test_training_call_is_unchanged_and_two_modes_write_portable_eight_model_sui
     assert result["model_files"] == sorted(expected_names)
     assert str(output.resolve()) not in json.dumps(metadata)
     assert str(built_dataset.resolve()) not in json.dumps(metadata)
+
+
+def test_generated_config_loads_existing_model_suite_from_repository_cwd(
+    built_dataset, tmp_path, monkeypatch
+):
+    _install_lgb_spy(monkeypatch)
+    output = tmp_path / "nested" / "models" / "limbuse-clean-v1"
+    train_clean_suite(built_dataset, output, "singles")
+    train_clean_suite(built_dataset, output, "doubles")
+    config_path = output / "model-config.yaml"
+    repository = Path(__file__).resolve().parents[2]
+    config = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    assert config["model.dir"] == Path(
+        os.path.relpath(output.resolve(), repository.resolve())
+    ).as_posix()
+
+    script = """
+import json
+from pathlib import Path
+import sys
+import yaml
+from hackerargs import args
+from piu_annotate.ml.models import LGBModel, ModelSuite
+
+config = yaml.safe_load(Path(sys.argv[1]).read_text(encoding="utf-8"))
+for key, value in config.items():
+    args[key] = value
+loaded = []
+def fake_load(filename):
+    path = Path(filename)
+    if not path.is_file():
+        raise FileNotFoundError(path)
+    loaded.append(path.resolve().name)
+    return object()
+LGBModel.load = staticmethod(fake_load)
+ModelSuite("singles")
+ModelSuite("doubles")
+print(json.dumps(sorted(loaded)))
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(config_path)],
+        cwd=repository,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout.strip().splitlines()[-1]) == sorted(
+        f"{mode}-{task}.txt"
+        for mode in ("singles", "doubles")
+        for task in LGBM_TASKS
+    )
 
 
 def test_training_refuses_mode_overwrite_before_training_and_failed_rebuild_is_atomic(
@@ -350,3 +448,45 @@ def test_training_refuses_mode_overwrite_before_training_and_failed_rebuild_is_a
     }
     assert after == before
     assert not output.with_name(f"{output.name}.staging").exists()
+
+
+def test_partial_copy_failure_cleans_staging_preserves_output_and_allows_retry(
+    built_dataset, tmp_path, monkeypatch
+):
+    _install_lgb_spy(monkeypatch)
+    output = tmp_path / "models"
+    train_clean_suite(built_dataset, output, "singles")
+    before = {
+        path.relative_to(output).as_posix(): path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
+    }
+    staged = output.with_name(f"{output.name}.staging")
+
+    import piu_annotate.transformer.baseline as baseline
+
+    real_copytree = baseline.shutil.copytree
+
+    def partial_copy_failure(source, destination):
+        Path(destination).mkdir()
+        (Path(destination) / "partial-copy.txt").write_text(
+            "incomplete", encoding="utf-8"
+        )
+        raise OSError("synthetic copy failure")
+
+    monkeypatch.setattr(baseline.shutil, "copytree", partial_copy_failure)
+    with pytest.raises(OSError, match="synthetic copy failure"):
+        train_clean_suite(built_dataset, output, "doubles")
+
+    after_failure = {
+        path.relative_to(output).as_posix(): path.read_bytes()
+        for path in output.rglob("*")
+        if path.is_file()
+    }
+    assert after_failure == before
+    assert not staged.exists()
+
+    monkeypatch.setattr(baseline.shutil, "copytree", real_copytree)
+    result = train_clean_suite(built_dataset, output, "doubles")
+    assert len(result["model_files"]) == 8
+    assert not staged.exists()

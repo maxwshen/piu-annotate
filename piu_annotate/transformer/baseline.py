@@ -266,8 +266,18 @@ def _package_versions() -> dict[str, str]:
     return versions
 
 
+def _repository_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def _repository_relative(path: Path) -> str:
+    return Path(
+        os.path.relpath(path.resolve(), start=_repository_root())
+    ).as_posix()
+
+
 def _git_revision() -> str:
-    repository = Path(__file__).resolve().parents[2]
+    repository = _repository_root()
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -332,7 +342,7 @@ def _write_config(staged_root: Path, output_root: Path) -> None:
     config = {
         "model": "lightgbm",
         "model.name": output_root.name,
-        "model.dir": ".",
+        "model.dir": _repository_relative(output_root),
     }
     for mode in MODES:
         for task in LGBM_TASKS:
@@ -397,12 +407,12 @@ def train_clean_suite(
         staged = output.with_name(f"{output.name}.staging")
         if staged.exists() or staged.is_symlink():
             raise FileExistsError(f"staging output already exists: {staged}")
-        if output.exists():
-            shutil.copytree(output, staged)
-        else:
-            staged.mkdir()
-
         try:
+            if output.exists():
+                shutil.copytree(output, staged)
+            else:
+                staged.mkdir()
+
             for task in LGBM_TASKS:
                 (staged / _model_filename(mode, task)).unlink(missing_ok=True)
 
@@ -459,8 +469,12 @@ def train_clean_suite(
             )
             _write_config(staged, output)
             atomic_replace_directory(staged, output, rebuild=output.exists())
-        except BaseException:
-            if staged.exists() and not staged.is_symlink():
+        except BaseException as error:
+            if staged.is_symlink() or (staged.exists() and not staged.is_dir()):
+                raise RuntimeError(
+                    f"owned staging path changed type during failed training: {staged}"
+                ) from error
+            if staged.exists():
                 shutil.rmtree(staged)
             raise
 
