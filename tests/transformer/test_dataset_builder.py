@@ -1,3 +1,4 @@
+import fcntl
 import json
 from pathlib import Path
 import subprocess
@@ -147,6 +148,26 @@ def test_builder_never_removes_preexisting_staging(write_chart, tmp_path):
     assert sentinel.read_text(encoding="utf-8") == "preserve"
 
 
+def test_concurrent_builder_fails_nonblocking_and_retries_after_lock_release(
+    write_chart, tmp_path
+):
+    source = tmp_path / "source"
+    write_chart("source/101824/song_S10_ARCADE.csv")
+    output = tmp_path / "dataset-v1"
+    lock_path = output.with_name(f".{output.name}.lock")
+    lock_path.touch()
+
+    with lock_path.open("a+", encoding="utf-8") as held_lock:
+        fcntl.flock(held_lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(RuntimeError, match="dataset build already in progress"):
+            build_canonical_dataset(DatasetBuildConfig(source, output))
+        assert not output.exists()
+
+    build_canonical_dataset(DatasetBuildConfig(source, output))
+    assert len(load_manifest(output)) == 1
+    assert lock_path.is_file()
+
+
 def test_unchanged_inputs_reproduce_byte_identical_files(write_chart, tmp_path):
     source = tmp_path / "source"
     write_chart("source/101824/song_S10_ARCADE.csv")
@@ -187,6 +208,9 @@ def test_equivalent_source_trees_in_different_checkouts_are_byte_identical(tmp_p
     second = write_equivalent_tree(tmp_path / "checkout-b")
 
     assert _files_below(first) == _files_below(second)
+    metadata = json.loads((first / "dataset.json").read_text(encoding="utf-8"))
+    assert metadata["source_root_name"] == "source"
+    assert "source_root" not in metadata
 
 
 def test_nested_output_and_exclude_directories_are_not_discovered(write_chart, tmp_path):

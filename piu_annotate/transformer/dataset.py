@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
+import errno
+import fcntl
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
 import re
 import shutil
@@ -682,7 +686,9 @@ def _build_canonical_dataset(config: DatasetBuildConfig) -> dict:
     ]
     metadata = {
         "schema_version": SCHEMA_VERSION,
-        "source_root": config.source_root.name or ".",
+        # Physical checkout paths stay runtime-only; manifest paths are relative
+        # to this logical source namespace.
+        "source_root_name": config.source_root.name or ".",
         "seed": config.seed,
         "split_ratios": {
             "train": config.ratios[0],
@@ -728,26 +734,54 @@ def _build_canonical_dataset(config: DatasetBuildConfig) -> dict:
     return result
 
 
+@contextmanager
+def _dataset_build_lock(output_root: Path):
+    lock_path = output_root.with_name(f".{output_root.name}.lock")
+    flags = os.O_CREAT | os.O_RDWR
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(lock_path, flags, 0o644)
+    except OSError as error:
+        raise RuntimeError(f"could not open dataset build lock: {lock_path}") from error
+    with os.fdopen(descriptor, "r+b") as lock_file:
+        try:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno in {errno.EACCES, errno.EAGAIN}:
+                raise RuntimeError(
+                    f"dataset build already in progress for output: {output_root}"
+                ) from error
+            raise
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def build_canonical_dataset(config: DatasetBuildConfig) -> dict:
     """Validate sources and atomically install a deterministic dataset snapshot."""
     if not isinstance(config, DatasetBuildConfig):
         raise TypeError("config must be a DatasetBuildConfig")
     output_root = config.output_root.absolute()
     output_root.parent.mkdir(parents=True, exist_ok=True)
-    staged_root = output_root.with_name(f"{output_root.name}.staging")
-    if staged_root.exists() or staged_root.is_symlink():
-        raise FileExistsError(f"staging output already exists: {staged_root}")
-    staged_root.mkdir()
-    try:
-        return _build_canonical_dataset(config)
-    except BaseException as error:
-        if staged_root.is_symlink() or (staged_root.exists() and not staged_root.is_dir()):
-            raise RuntimeError(
-                f"owned staging path changed type during failed build: {staged_root}"
-            ) from error
-        if staged_root.exists():
-            shutil.rmtree(staged_root)
-        raise
+    with _dataset_build_lock(output_root):
+        staged_root = output_root.with_name(f"{output_root.name}.staging")
+        if staged_root.exists() or staged_root.is_symlink():
+            raise FileExistsError(f"staging output already exists: {staged_root}")
+        staged_root.mkdir()
+        try:
+            return _build_canonical_dataset(config)
+        except BaseException as error:
+            if staged_root.is_symlink() or (
+                staged_root.exists() and not staged_root.is_dir()
+            ):
+                raise RuntimeError(
+                    f"owned staging path changed type during failed build: {staged_root}"
+                ) from error
+            if staged_root.exists():
+                shutil.rmtree(staged_root)
+            raise
 
 
 __all__ = [
