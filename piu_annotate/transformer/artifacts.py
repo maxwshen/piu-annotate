@@ -3,8 +3,10 @@
 from dataclasses import dataclass
 from datetime import date, datetime
 import hashlib
+import os
 from pathlib import Path
 import shutil
+import stat
 
 
 IDENTITY_COLUMNS = ("Time", "Beat", "Line", "Line with active holds")
@@ -15,6 +17,15 @@ class MaskedLabel:
     row_idx: int
     limb_idx: int
     symbol: str
+
+
+@dataclass(frozen=True)
+class AtomicReplaceResult:
+    """Outcome after the atomic install commit point."""
+
+    committed: bool
+    cleanup_pending: bool
+    backup_path: Path | None
 
 
 def chart_input_hash(df):
@@ -89,25 +100,130 @@ def _validate_sibling_directories(staged, output):
     return staged_path, output_path
 
 
-def atomic_replace_directory(staged, output, rebuild):
-    """Install a sibling staged directory, preserving output unless rebuilding."""
-    staged_path, output_path = _validate_sibling_directories(staged, output)
-    if not output_path.exists():
-        staged_path.rename(output_path)
-        return
-    if not rebuild:
-        raise FileExistsError(f"output already exists: {output_path}")
-    if not output_path.is_dir():
-        raise ValueError("output must be a directory")
+def _component_name(name, description: str) -> str:
+    value = os.fspath(name)
+    if value in {"", ".", ".."} or Path(value).name != value:
+        raise ValueError(f"{description} must be one directory entry name")
+    return value
 
-    backup_path = output_path.with_name(f".{output_path.name}.backup")
-    if backup_path.exists() or backup_path.is_symlink():
-        raise FileExistsError(f"backup already exists: {backup_path}")
 
-    output_path.rename(backup_path)
+def _directory_entry_exists(parent_fd: int, name: str, description: str) -> bool:
     try:
-        staged_path.rename(output_path)
+        metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(metadata.st_mode):
+        raise ValueError(f"{description} must be a directory, not a link: {name}")
+    return True
+
+
+def _fd_child_path(parent_fd: int, name: str) -> Path:
+    return Path("/proc/self/fd") / str(parent_fd) / name
+
+
+def atomic_replace_directory_at(
+    parent_fd: int,
+    staged_name,
+    output_name,
+    rebuild,
+    *,
+    backup_display_path: Path | None = None,
+) -> AtomicReplaceResult:
+    """Install sibling directory entries relative to one pinned parent inode."""
+    staged_name = _component_name(staged_name, "staged")
+    output_name = _component_name(output_name, "output")
+    if staged_name == output_name:
+        raise ValueError("staged and output must be different directories")
+    if not _directory_entry_exists(parent_fd, staged_name, "staged"):
+        raise ValueError("staged must be an existing directory")
+
+    backup_name = f".{output_name}.backup"
+    backup_path = backup_display_path or _fd_child_path(parent_fd, backup_name)
+    output_exists = _directory_entry_exists(parent_fd, output_name, "output")
+    if output_exists and not rebuild:
+        raise FileExistsError(f"output already exists: {output_name}")
+
+    backup_exists = _directory_entry_exists(parent_fd, backup_name, "backup")
+    if backup_exists:
+        if output_exists:
+            try:
+                shutil.rmtree(_fd_child_path(parent_fd, backup_name))
+            except Exception as error:
+                raise RuntimeError(
+                    f"previous committed backup cleanup is still pending: {backup_path}"
+                ) from error
+        else:
+            os.rename(
+                backup_name,
+                output_name,
+                src_dir_fd=parent_fd,
+                dst_dir_fd=parent_fd,
+            )
+            output_exists = True
+            if not rebuild:
+                raise FileExistsError(f"recovered output already exists: {output_name}")
+
+    if not output_exists:
+        os.rename(
+            staged_name,
+            output_name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
+        return AtomicReplaceResult(True, False, None)
+
+    os.rename(
+        output_name,
+        backup_name,
+        src_dir_fd=parent_fd,
+        dst_dir_fd=parent_fd,
+    )
+    try:
+        os.rename(
+            staged_name,
+            output_name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
     except BaseException:
-        backup_path.rename(output_path)
+        os.rename(
+            backup_name,
+            output_name,
+            src_dir_fd=parent_fd,
+            dst_dir_fd=parent_fd,
+        )
         raise
-    shutil.rmtree(backup_path)
+    try:
+        shutil.rmtree(_fd_child_path(parent_fd, backup_name))
+    except BaseException:
+        return AtomicReplaceResult(True, True, backup_path)
+    return AtomicReplaceResult(True, False, None)
+
+
+def atomic_replace_directory(staged, output, rebuild):
+    """Install a sibling staged directory with an explicit rename commit point.
+
+    Before ``staged`` is renamed to ``output``, failures restore the old output
+    and propagate. After that rename, the new output is committed: failure to
+    remove the exact old ``.backup`` is returned as cleanup-pending success.
+    A later rebuild clears such a stale backup before touching the output.
+    """
+    staged_path, output_path = _validate_sibling_directories(staged, output)
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    parent_fd = os.open(staged_path.parent, flags)
+    try:
+        return atomic_replace_directory_at(
+            parent_fd,
+            staged_path.name,
+            output_path.name,
+            rebuild,
+            backup_display_path=output_path.with_name(
+                f".{output_path.name}.backup"
+            ),
+        )
+    finally:
+        os.close(parent_fd)

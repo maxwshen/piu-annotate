@@ -19,7 +19,7 @@ from typing import Literal
 import numpy as np
 import pandas as pd
 
-from .artifacts import atomic_replace_directory
+from .artifacts import atomic_replace_directory_at
 
 SCHEMA_VERSION = "limbuse-evaluation-v1"
 NLL_EPSILON = 1e-15
@@ -54,7 +54,6 @@ PREDICTION_KEY_COLUMNS = (
     "post_tactics",
     "chart_id",
     "arrow_index",
-    "panel",
 )
 SPLITS = ("train", "val", "test")
 MODES = ("singles", "doubles")
@@ -74,7 +73,87 @@ LENGTH_BANDS = (
     (256, 512, "256-511"),
     (512, None, "512+"),
 )
+
+
+def _schema_column(
+    name: str,
+    logical_type: str,
+    pandas_dtype: str,
+    domain: dict,
+    *,
+    nullable: bool = False,
+) -> dict:
+    return {
+        "name": name,
+        "logical_type": logical_type,
+        "nullable": nullable,
+        "domain": domain,
+        "csv": {
+            "pandas_dtype": pandas_dtype,
+            "null_token": "" if nullable else None,
+        },
+    }
+
+
+PREDICTION_SCHEMA = (
+    _schema_column("chart_id", "string", "string", {"nonempty_trimmed": True}),
+    _schema_column("split", "string", "string", {"enum": list(SPLITS)}),
+    _schema_column("mode", "string", "string", {"enum": list(MODES)}),
+    _schema_column("level", "integer", "Int64", {"minimum": 1, "maximum": 99}),
+    _schema_column("chart_length", "integer", "Int64", {"minimum": 1}),
+    _schema_column(
+        "arrow_index",
+        "integer",
+        "Int64",
+        {"minimum": 0, "exclusive_maximum_column": "chart_length"},
+    ),
+    _schema_column("row_index", "integer", "Int64", {"minimum": 0}),
+    _schema_column(
+        "panel",
+        "integer",
+        "Int64",
+        {"minimum": 0, "exclusive_maximum_by_mode": {"singles": 5, "doubles": 10}},
+    ),
+    _schema_column("label", "integer", "Int64", {"enum": [0, 1]}),
+    _schema_column(
+        "prob_right",
+        "number",
+        "Float64",
+        {"minimum": 0.0, "maximum": 1.0, "finite": True},
+    ),
+    _schema_column("prediction", "integer", "Int64", {"enum": [0, 1]}),
+    _schema_column("action", "string", "string", {"enum": list(ACTIONS)}),
+    _schema_column("multihit", "boolean", "boolean", {"enum": [False, True]}),
+    _schema_column("active_hold", "boolean", "boolean", {"enum": [False, True]}),
+    _schema_column("bracketable", "boolean", "boolean", {"enum": [False, True]}),
+    _schema_column(
+        "evaluation_mode",
+        "string",
+        "string",
+        {"enum": list(EVALUATION_MODES)},
+    ),
+    _schema_column(
+        "model_family", "string", "string", {"enum": list(MODEL_FAMILIES)}
+    ),
+    _schema_column(
+        "model_id",
+        "string",
+        "string",
+        {"nonempty_trimmed": True, "absolute_path": False},
+    ),
+    _schema_column("seed", "integer", "Int64", {"minimum": 0}, nullable=True),
+    _schema_column(
+        "runtime_seconds",
+        "number",
+        "Float64",
+        {"minimum": 0.0, "finite": True},
+    ),
+    _schema_column("post_tactics", "boolean", "boolean", {"enum": [False, True]}),
+)
+if tuple(column["name"] for column in PREDICTION_SCHEMA) != PREDICTION_COLUMNS:
+    raise RuntimeError("prediction schema columns are out of sync")
 _METRIC_REQUIRED_COLUMNS = ("chart_id", "label", "prob_right")
+_MINIMAL_METRIC_OPTIONAL_COLUMNS = ("prediction", "arrow_index")
 _MODEL_IDENTITY_COLUMNS = (
     "model_family",
     "model_id",
@@ -212,7 +291,7 @@ def records_to_frame(records) -> pd.DataFrame:
 
     Unknown targets are invalid rather than being silently filtered. The
     canonical key deliberately includes model/checkpoint/seed, evaluation
-    mode, tactic stage, and the chart arrow/panel coordinate.
+    mode, tactic stage, and the globally unique chart arrow coordinate.
     """
     items = list(records)
     if not items:
@@ -327,9 +406,10 @@ def records_to_frame(records) -> pd.DataFrame:
     )
     _ensure_consistent(
         frame,
-        ("chart_id", "arrow_index", "panel"),
+        ("chart_id", "arrow_index"),
         (
             "row_index",
+            "panel",
             "label",
             "action",
             "multihit",
@@ -347,10 +427,40 @@ def records_to_frame(records) -> pd.DataFrame:
     return frame
 
 
+def _canonical_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    if not frame.columns.is_unique:
+        raise ValueError("canonical prediction frame has duplicate column names")
+    if set(frame.columns) != set(PREDICTION_COLUMNS):
+        raise ValueError(
+            "frame must use either the minimal metric schema or complete canonical "
+            "prediction schema"
+        )
+    records = []
+    for values in frame.loc[:, PREDICTION_COLUMNS].to_dict(orient="records"):
+        if pd.isna(values["seed"]):
+            values["seed"] = None
+        records.append(PredictionRecord(**values))
+    return records_to_frame(records)
+
+
 def _metric_frame(frame: pd.DataFrame) -> pd.DataFrame:
     if not isinstance(frame, pd.DataFrame):
         raise TypeError("frame must be a pandas DataFrame")
-    _require_columns(frame, _METRIC_REQUIRED_COLUMNS, "metric frame")
+    if not frame.columns.is_unique:
+        raise ValueError("metric frame has duplicate column names")
+    columns = set(frame.columns)
+    if columns == set(PREDICTION_COLUMNS):
+        return _canonical_frame(frame)
+    minimal_columns = set(_METRIC_REQUIRED_COLUMNS) | set(
+        _MINIMAL_METRIC_OPTIONAL_COLUMNS
+    )
+    if not set(_METRIC_REQUIRED_COLUMNS).issubset(columns) or not columns.issubset(
+        minimal_columns
+    ):
+        raise ValueError(
+            "frame must use either the minimal metric schema or complete canonical "
+            "prediction schema"
+        )
     if frame.empty:
         raise ValueError("metrics require at least one prediction")
     for row_index, chart_id in enumerate(frame["chart_id"].tolist()):
@@ -382,21 +492,28 @@ def _metric_frame(frame: pd.DataFrame) -> pd.DataFrame:
                 raise ValueError(f"arrow_index at row {row_index} must be nonnegative")
             arrow_indices.append(int(value))
         validated["arrow_index"] = np.asarray(arrow_indices, dtype=np.int64)
+        if bool(validated.duplicated(["chart_id", "arrow_index"]).any()):
+            raise ValueError("duplicate chart arrow coordinate in minimal metric frame")
     return validated
 
 
 def _chart_group_columns(frame: pd.DataFrame) -> list[str]:
-    return [
-        *[column for column in _MODEL_IDENTITY_COLUMNS if column in frame.columns],
-        "chart_id",
-    ]
+    if set(PREDICTION_COLUMNS).issubset(frame.columns):
+        return [*_MODEL_IDENTITY_COLUMNS, "chart_id"]
+    return ["chart_id"]
 
 
 def _calibration(probabilities, labels, n_bins: int) -> tuple[float, list[dict]]:
-    # int(p * n) makes every inner boundary a member of the bin on its right;
-    # min keeps the inclusive probability 1.0 in the final bin.
-    assignments = np.minimum(
-        (probabilities * n_bins).astype(np.int64), n_bins - 1
+    edges = np.asarray(
+        [bin_index / n_bins for bin_index in range(n_bins + 1)],
+        dtype=np.float64,
+    )
+    # side="right" assigns exact interior lower edges to the bin on their
+    # right; clipping keeps the inclusive probability 1.0 in the final bin.
+    assignments = np.clip(
+        np.searchsorted(edges, probabilities, side="right") - 1,
+        0,
+        n_bins - 1,
     )
     bins = []
     weighted_gap = 0.0
@@ -415,8 +532,8 @@ def _calibration(probabilities, labels, n_bins: int) -> tuple[float, list[dict]]
         bins.append(
             {
                 "bin_index": bin_index,
-                "lower": bin_index / n_bins,
-                "upper": (bin_index + 1) / n_bins,
+                "lower": float(edges[bin_index]),
+                "upper": float(edges[bin_index + 1]),
                 "lower_inclusive": True,
                 "upper_inclusive": bin_index == n_bins - 1,
                 "support": support,
@@ -439,11 +556,8 @@ def _binary_view_metrics(actual, predicted, prefix: str) -> dict:
     accuracy = (true_positive + true_negative) / count if count else None
     precision = true_positive / predicted_positive if predicted_positive else None
     recall = true_positive / support if support else None
-    f1 = (
-        2.0 * precision * recall / (precision + recall)
-        if precision is not None and recall is not None and precision + recall
-        else None
-    )
+    f1_denominator = 2 * true_positive + false_positive + false_negative
+    f1 = 2.0 * true_positive / f1_denominator if f1_denominator else None
     return {
         f"{prefix}_transition_support": support,
         f"{prefix}_transition_predicted_positive_count": predicted_positive,
@@ -461,10 +575,7 @@ def _transition_metrics(frame: pd.DataFrame) -> dict:
     if "arrow_index" in frame.columns:
         group_columns = _chart_group_columns(frame)
         for _, chart in frame.groupby(group_columns, sort=True, dropna=False):
-            sort_columns = ["arrow_index"]
-            if "panel" in chart.columns:
-                sort_columns.append("panel")
-            ordered = chart.sort_values(sort_columns, kind="stable")
+            ordered = chart.sort_values("arrow_index", kind="stable")
             arrows = ordered["arrow_index"].to_numpy(dtype=np.int64)
             labels = ordered["label"].to_numpy(dtype=np.int64)
             predictions = ordered["prediction"].to_numpy(dtype=np.int64)
@@ -495,43 +606,11 @@ def _band_value(value: int, bands) -> str:
 
 
 def _slice_frame(frame: pd.DataFrame) -> pd.DataFrame:
-    required = (
-        *_METRIC_REQUIRED_COLUMNS,
-        "mode",
-        "level",
-        "chart_length",
-        "action",
-        "multihit",
-        "active_hold",
-        "bracketable",
-        "evaluation_mode",
-        "post_tactics",
-    )
-    _require_columns(frame, required, "slice frame")
-    validated = _metric_frame(frame)
-    for row_index, row in enumerate(validated.itertuples(index=False)):
-        _validate_choice(row.mode, "mode", MODES, row_index)
-        level = _validate_integer(row.level, "level", row_index, 1)
-        if level > 99:
-            raise ValueError(f"level at row {row_index} must be at most 99")
-        _validate_integer(row.chart_length, "chart_length", row_index, 1)
-        _validate_choice(row.action, "action", ACTIONS, row_index)
-        _validate_boolean(row.multihit, "multihit", row_index)
-        _validate_boolean(row.active_hold, "active_hold", row_index)
-        _validate_boolean(row.bracketable, "bracketable", row_index)
-        _validate_choice(
-            row.evaluation_mode,
-            "evaluation_mode",
-            EVALUATION_MODES,
-            row_index,
-        )
-        _validate_boolean(row.post_tactics, "post_tactics", row_index)
-    _ensure_consistent(
-        validated,
-        ("chart_id",),
-        ("mode", "level", "chart_length"),
-        "chart metadata",
-    )
+    if not isinstance(frame, pd.DataFrame):
+        raise TypeError("frame must be a pandas DataFrame")
+    if set(frame.columns) != set(PREDICTION_COLUMNS):
+        raise ValueError("slice frame must use the complete canonical prediction schema")
+    validated = _canonical_frame(frame)
     validated["_level_band"] = [
         _band_value(int(value), LEVEL_BANDS) for value in validated["level"]
     ]
@@ -558,7 +637,10 @@ def compute_slices(frame: pd.DataFrame, n_calibration_bins: int = 10) -> pd.Data
     """
     validated = _slice_frame(frame)
     overall = _scalar_metrics(
-        compute_metrics(validated, n_calibration_bins=n_calibration_bins)
+        compute_metrics(
+            validated.loc[:, PREDICTION_COLUMNS],
+            n_calibration_bins=n_calibration_bins,
+        )
     )
     rows = [
         {"slice_dimension": "overall", "slice_value": "all", **overall}
@@ -617,7 +699,8 @@ def compute_slices(frame: pd.DataFrame, n_calibration_bins: int = 10) -> pd.Data
                     "slice_value": display_value,
                     **_scalar_metrics(
                         compute_metrics(
-                            selected, n_calibration_bins=n_calibration_bins
+                            selected.loc[:, PREDICTION_COLUMNS],
+                            n_calibration_bins=n_calibration_bins,
                         )
                     ),
                 }
@@ -681,70 +764,104 @@ def _repository_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
-def _resolved_within_repository(path: Path, repository: Path) -> Path:
-    resolved = path.resolve(strict=True)
-    try:
-        resolved.relative_to(repository)
-    except ValueError as error:
-        raise ValueError(
-            f"output must resolve strictly below repository root {repository}: {resolved}"
-        ) from error
-    return resolved
-
-
-def _validated_output_path(output_root) -> tuple[Path, Path]:
+def _output_parent_components(output_root) -> tuple[Path, tuple[str, ...], str]:
     repository = _repository_root().resolve(strict=True)
     output = Path(output_root).absolute()
     if output.name in {"", ".", ".."}:
         raise ValueError("output must name a directory below the repository root")
-    if output.is_symlink():
-        raise ValueError(f"output must not be a symbolic link: {output}")
-
-    existing = output
-    while not existing.exists() and not existing.is_symlink():
-        parent = existing.parent
-        if parent == existing:
-            break
-        existing = parent
-    resolved_existing = existing.resolve(strict=True)
+    resolved_parent = output.parent.resolve(strict=False)
     try:
-        relative = resolved_existing.relative_to(repository)
+        relative_parent = resolved_parent.relative_to(repository)
     except ValueError as error:
         raise ValueError(
             "output must resolve strictly below repository root "
             f"{repository}: {output}"
         ) from error
-    if output.exists() and relative == Path("."):
+    if output.resolve(strict=False) == repository:
         raise ValueError(
             "output must resolve strictly below repository root "
             f"{repository}: {output}"
         )
-    return output, repository
+    return repository, relative_parent.parts, output.name
+
+
+def _directory_open_flags() -> int:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    return flags
 
 
 @contextmanager
-def _output_lock(output_root: Path):
-    lock_path = output_root.with_name(f".{output_root.name}.lock")
+def _pinned_output_parent(output_root):
+    repository, parent_parts, output_name = _output_parent_components(output_root)
+    parent_fd = os.open(repository, _directory_open_flags())
+    try:
+        for part in parent_parts:
+            try:
+                child_fd = os.open(
+                    part, _directory_open_flags(), dir_fd=parent_fd
+                )
+            except FileNotFoundError:
+                try:
+                    os.mkdir(part, 0o755, dir_fd=parent_fd)
+                except FileExistsError:
+                    pass
+                child_fd = os.open(
+                    part, _directory_open_flags(), dir_fd=parent_fd
+                )
+            except OSError as error:
+                raise ValueError(
+                    "output parent must contain only real directories below "
+                    f"repository root {repository}"
+                ) from error
+            os.close(parent_fd)
+            parent_fd = child_fd
+        yield parent_fd, output_name
+    finally:
+        os.close(parent_fd)
+
+
+def _pinned_child_path(parent_fd: int, name: str) -> Path:
+    return Path("/proc/self/fd") / str(parent_fd) / name
+
+
+@contextmanager
+def _output_lock_at(parent_fd: int, output_name: str):
+    lock_name = f".{output_name}.lock"
     flags = os.O_CREAT | os.O_RDWR
     if hasattr(os, "O_NOFOLLOW"):
         flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
     try:
-        descriptor = os.open(lock_path, flags, 0o644)
+        descriptor = os.open(lock_name, flags, 0o644, dir_fd=parent_fd)
     except OSError as error:
-        raise RuntimeError(f"could not open evaluation lock: {lock_path}") from error
+        raise RuntimeError(f"could not open evaluation lock: {lock_name}") from error
     with os.fdopen(descriptor, "r+b") as lock_file:
         try:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as error:
             if error.errno in {errno.EACCES, errno.EAGAIN}:
                 raise RuntimeError(
-                    f"evaluation already in progress for output: {output_root}"
+                    f"evaluation already in progress for output: {output_name}"
                 ) from error
             raise
         try:
             yield
         finally:
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+@contextmanager
+def _output_lock(output_root: Path):
+    with _pinned_output_parent(output_root) as (parent_fd, output_name):
+        with _output_lock_at(parent_fd, output_name):
+            yield
 
 
 def _metadata_value(value, location: str):
@@ -873,13 +990,15 @@ def write_evaluation(
         "slices.csv": _sha256(slices_payload),
     }
     schema_payload = json.dumps(
-        list(PREDICTION_COLUMNS),
+        list(PREDICTION_SCHEMA),
         ensure_ascii=False,
+        sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
     derived_metadata = {
         "schema_version": SCHEMA_VERSION,
         "prediction_columns": list(PREDICTION_COLUMNS),
+        "prediction_schema": list(PREDICTION_SCHEMA),
         "prediction_key_columns": list(PREDICTION_KEY_COLUMNS),
         "prediction_schema_sha256": _sha256(schema_payload),
         "record_count": int(len(frame)),
@@ -895,41 +1014,49 @@ def write_evaluation(
     artifact_metadata.update(derived_metadata)
     metadata_payload = _json_bytes(artifact_metadata)
 
-    output, repository = _validated_output_path(output_root)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    _resolved_within_repository(output.parent, repository)
+    with _pinned_output_parent(output_root) as (parent_fd, output_name):
+        output = _pinned_child_path(parent_fd, output_name)
+        with _output_lock_at(parent_fd, output_name):
+            if output.is_symlink():
+                raise ValueError(f"output must not be a symbolic link: {output_name}")
+            if output.exists():
+                if not output.is_dir():
+                    raise ValueError(f"output must be a directory: {output_name}")
+                if any(path.is_symlink() for path in output.rglob("*")):
+                    raise ValueError(
+                        "evaluation artifact must not contain symbolic links: "
+                        f"{output_name}"
+                    )
+                if not rebuild:
+                    raise FileExistsError(f"output already exists: {output_name}")
+                _read_owned_metadata(output)
 
-    with _output_lock(output):
-        if output.is_symlink():
-            raise ValueError(f"output must not be a symbolic link: {output}")
-        if output.exists():
-            if not output.is_dir():
-                raise ValueError(f"output must be a directory: {output}")
-            if any(path.is_symlink() for path in output.rglob("*")):
-                raise ValueError(
-                    f"evaluation artifact must not contain symbolic links: {output}"
+            staging = Path(
+                tempfile.mkdtemp(
+                    prefix=f".{output_name}.staging-",
+                    dir=str(_pinned_child_path(parent_fd, "")),
                 )
-            if not rebuild:
-                raise FileExistsError(f"output already exists: {output}")
-            _read_owned_metadata(output)
-
-        staging = Path(
-            tempfile.mkdtemp(
-                prefix=f".{output.name}.staging-", dir=str(output.parent)
             )
-        )
-        try:
-            _write_bytes(staging / "predictions.csv", predictions_payload)
-            _write_bytes(staging / "metrics.json", metrics_payload)
-            _write_bytes(staging / "slices.csv", slices_payload)
-            _write_bytes(staging / "metadata.json", metadata_payload)
-            atomic_replace_directory(staging, output, rebuild=bool(rebuild))
-        except BaseException as error:
-            if staging.is_symlink() or (staging.exists() and not staging.is_dir()):
-                raise RuntimeError(
-                    f"owned staging path changed type during failed evaluation: {staging}"
-                ) from error
-            if staging.exists():
-                shutil.rmtree(staging)
-            raise
+            try:
+                _write_bytes(staging / "predictions.csv", predictions_payload)
+                _write_bytes(staging / "metrics.json", metrics_payload)
+                _write_bytes(staging / "slices.csv", slices_payload)
+                _write_bytes(staging / "metadata.json", metadata_payload)
+                atomic_replace_directory_at(
+                    parent_fd,
+                    staging.name,
+                    output_name,
+                    rebuild=bool(rebuild),
+                )
+            except BaseException as error:
+                if staging.is_symlink() or (
+                    staging.exists() and not staging.is_dir()
+                ):
+                    raise RuntimeError(
+                        "owned staging path changed type during failed evaluation: "
+                        f"{staging.name}"
+                    ) from error
+                if staging.exists():
+                    shutil.rmtree(staging)
+                raise
     return artifact_metadata

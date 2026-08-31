@@ -102,6 +102,69 @@ def test_atomic_replace_directory_installs_staged_directory_and_removes_backup(t
     assert sorted(path.name for path in tmp_path.iterdir()) == ["output"]
 
 
+def test_atomic_replace_cleanup_failure_is_committed_with_recoverable_backup(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    original_rmtree = artifacts.shutil.rmtree
+    failed = False
+
+    def fail_first_backup_cleanup(path, *args, **kwargs):
+        nonlocal failed
+        if Path(path).name == backup.name and not failed:
+            failed = True
+            raise KeyboardInterrupt("injected committed cleanup interruption")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts.shutil, "rmtree", fail_first_backup_cleanup)
+
+    result = atomic_replace_directory(staged, output, rebuild=True)
+
+    assert result.committed is True
+    assert result.cleanup_pending is True
+    assert result.backup_path == backup
+    assert (output / "new.txt").read_text() == "new"
+    assert (backup / "old.txt").read_text() == "old"
+
+    next_staged = tmp_path / "next-staged"
+    next_staged.mkdir()
+    (next_staged / "newer.txt").write_text("newer")
+    next_result = atomic_replace_directory(next_staged, output, rebuild=True)
+
+    assert next_result.committed is True
+    assert next_result.cleanup_pending is False
+    assert next_result.backup_path is None
+    assert (output / "newer.txt").read_text() == "newer"
+    assert not backup.exists()
+
+
+def test_atomic_replace_never_follows_a_backup_symlink(tmp_path):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    outside = tmp_path / "outside"
+    backup = tmp_path / ".output.backup"
+    staged.mkdir()
+    output.mkdir()
+    outside.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    (outside / "keep.txt").write_text("keep")
+    backup.symlink_to(outside, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="backup must be a directory, not a link"):
+        atomic_replace_directory(staged, output, rebuild=True)
+
+    assert (output / "old.txt").read_text() == "old"
+    assert (outside / "keep.txt").read_text() == "keep"
+    assert backup.is_symlink()
+
+
 def test_atomic_replace_directory_restores_output_when_install_rename_fails(
     tmp_path, monkeypatch
 ):
@@ -112,14 +175,14 @@ def test_atomic_replace_directory_restores_output_when_install_rename_fails(
     output.mkdir()
     (staged / "new.txt").write_text("new")
     (output / "old.txt").write_text("old")
-    original_rename = Path.rename
+    original_rename = artifacts.os.rename
 
-    def fail_only_staged_install(self, target):
-        if self == staged and Path(target) == output:
+    def fail_only_staged_install(source, target, *args, **kwargs):
+        if Path(source).name == staged.name and Path(target).name == output.name:
             raise OSError("injected staged install failure")
-        return original_rename(self, target)
+        return original_rename(source, target, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "rename", fail_only_staged_install)
+    monkeypatch.setattr(artifacts.os, "rename", fail_only_staged_install)
 
     with pytest.raises(OSError, match="injected staged install failure"):
         atomic_replace_directory(staged, output, rebuild=True)

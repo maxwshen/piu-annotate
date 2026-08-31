@@ -7,6 +7,7 @@ import sys
 import pandas as pd
 import pytest
 
+from piu_annotate.transformer import artifacts as artifact_primitives
 from piu_annotate.transformer.dataset import (
     DatasetBuildConfig,
     assign_group_splits,
@@ -112,15 +113,18 @@ def test_failed_rebuild_cleans_owned_staging_and_allows_retry(
     sentinel.write_text("old output", encoding="utf-8")
     staged = output.with_name(f"{output.name}.staging")
     backup = output.with_name(f".{output.name}.backup")
-    original_rename = Path.rename
+    original_rename = artifact_primitives.os.rename
 
-    def fail_staged_install(self, target):
-        if self == staged and Path(target) == output:
+    def fail_staged_install(source_name, target_name, *args, **kwargs):
+        if (
+            Path(source_name).name == staged.name
+            and Path(target_name).name == output.name
+        ):
             raise OSError("injected staged install failure")
-        return original_rename(self, target)
+        return original_rename(source_name, target_name, *args, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(Path, "rename", fail_staged_install)
+        patch.setattr(artifact_primitives.os, "rename", fail_staged_install)
         with pytest.raises(OSError, match="injected staged install failure"):
             build_canonical_dataset(config)
 
@@ -130,6 +134,41 @@ def test_failed_rebuild_cleans_owned_staging_and_allows_retry(
 
     build_canonical_dataset(config)
     assert not sentinel.exists()
+    assert len(load_manifest(output)) == 1
+
+
+def test_rebuild_commits_when_old_backup_cleanup_is_deferred(
+    write_chart, tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    write_chart("source/101824/song_S10_ARCADE.csv")
+    output = tmp_path / "dataset-v1"
+    config = DatasetBuildConfig(source, output, rebuild=True)
+    build_canonical_dataset(config)
+    (output / "sentinel.txt").write_text("old output", encoding="utf-8")
+    old = _files_below(output)
+    backup = output.with_name(f".{output.name}.backup")
+    original_rmtree = artifact_primitives.shutil.rmtree
+    failed = False
+
+    def fail_first_backup_cleanup(path, *args, **kwargs):
+        nonlocal failed
+        if Path(path).name == backup.name and not failed:
+            failed = True
+            raise OSError("injected committed cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        artifact_primitives.shutil, "rmtree", fail_first_backup_cleanup
+    )
+
+    build_canonical_dataset(config)
+
+    assert not (output / "sentinel.txt").exists()
+    assert _files_below(backup) == old
+
+    build_canonical_dataset(config)
+    assert not backup.exists()
     assert len(load_manifest(output)) == 1
 
 

@@ -593,9 +593,6 @@ def _build_canonical_dataset(config: DatasetBuildConfig) -> dict:
         raise FileExistsError(f"output already exists: {output_root}")
     output_root.parent.mkdir(parents=True, exist_ok=True)
     staged_root = output_root.with_name(f"{output_root.name}.staging")
-    backup_root = output_root.with_name(f".{output_root.name}.backup")
-    if backup_root.exists() or backup_root.is_symlink():
-        raise FileExistsError(f"backup already exists: {backup_root}")
 
     paths = _discover_sources(source_root, output_root)
     if not paths:

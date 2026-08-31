@@ -1,4 +1,5 @@
 import math
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 import hashlib
 import json
@@ -8,12 +9,14 @@ import numpy as np
 import pandas as pd
 import pytest
 
+import piu_annotate.transformer.artifacts as artifact_primitives
 import piu_annotate.transformer.evaluation as evaluation
 from piu_annotate.transformer.evaluation import (
     LENGTH_BANDS,
     LEVEL_BANDS,
     PREDICTION_COLUMNS,
     PREDICTION_KEY_COLUMNS,
+    PREDICTION_SCHEMA,
     PredictionRecord,
     SCHEMA_VERSION,
     compute_metrics,
@@ -135,6 +138,30 @@ def test_calibration_bins_are_left_closed_and_last_bin_includes_one():
     assert math.isclose(metrics["ece"], 0.24999975)
 
 
+def test_calibration_uses_explicit_edges_for_non_power_of_two_bin_counts():
+    edge = 15 / 22
+    probabilities = [
+        np.nextafter(edge, 0.0),
+        edge,
+        np.nextafter(edge, 1.0),
+        1.0,
+    ]
+    frame = pd.DataFrame(
+        {
+            "chart_id": ["a"] * len(probabilities),
+            "label": [0, 1, 1, 1],
+            "prob_right": probabilities,
+        }
+    )
+
+    bins = compute_metrics(frame, n_calibration_bins=22)["calibration_bins"]
+
+    assert bins[14]["support"] == 1
+    assert bins[15]["support"] == 2
+    assert bins[15]["lower"] == edge
+    assert bins[-1]["support"] == 1
+
+
 def test_probability_half_predicts_right_and_zero_one_nll_is_finite():
     tied = compute_metrics(
         pd.DataFrame(
@@ -162,31 +189,31 @@ def test_probability_half_predicts_right_and_zero_one_nll_is_finite():
 
 
 def test_transitions_sort_by_arrow_and_do_not_cross_chart_or_seed_boundaries():
-    rows = []
+    records = []
     for seed, chart_id, labels, predictions in (
         (0, "a", [0, 0, 1, 1, 0], [0, 0, 0, 1, 0]),
         (0, "b", [1, 1], [1, 1]),
-        (1, "a", [0, 1], [0, 1]),
+        (1, "a", [0, 0], [0, 0]),
     ):
         for arrow_index, (label, prediction) in enumerate(
             zip(labels, predictions, strict=True)
         ):
-            rows.append(
-                {
-                    "chart_id": chart_id,
-                    "seed": seed,
-                    "model_family": "transformer",
-                    "model_id": "checkpoint",
-                    "evaluation_mode": "teacher_forced",
-                    "post_tactics": False,
-                    "arrow_index": arrow_index,
-                    "panel": arrow_index % 5,
-                    "label": label,
-                    "prob_right": 0.9 if prediction else 0.1,
-                    "prediction": prediction,
-                }
+            records.append(
+                _record(
+                    chart_id=chart_id,
+                    chart_length=5 if chart_id == "a" else 2,
+                    seed=seed,
+                    arrow_index=arrow_index,
+                    row_index=arrow_index,
+                    panel=arrow_index % 5,
+                    label=label,
+                    prob_right=0.9 if prediction else 0.1,
+                    prediction=prediction,
+                )
             )
-    frame = pd.DataFrame(rows).sample(frac=1.0, random_state=7).reset_index(drop=True)
+    frame = records_to_frame(records).sample(frac=1.0, random_state=7).reset_index(
+        drop=True
+    )
 
     metrics = compute_metrics(frame)
 
@@ -196,13 +223,18 @@ def test_transitions_sort_by_arrow_and_do_not_cross_chart_or_seed_boundaries():
         metrics["alternate_transition_positive_class"]
         == "adjacent labels are different"
     )
-    for view in ("same", "alternate"):
-        assert metrics[f"{view}_transition_support"] == 3
-        assert metrics[f"{view}_transition_predicted_positive_count"] == 3
-        assert metrics[f"{view}_transition_accuracy"] == pytest.approx(2 / 3)
-        assert metrics[f"{view}_transition_precision"] == pytest.approx(2 / 3)
-        assert metrics[f"{view}_transition_recall"] == pytest.approx(2 / 3)
-        assert metrics[f"{view}_transition_f1"] == pytest.approx(2 / 3)
+    assert metrics["same_transition_support"] == 4
+    assert metrics["same_transition_predicted_positive_count"] == 4
+    assert metrics["same_transition_accuracy"] == pytest.approx(2 / 3)
+    assert metrics["same_transition_precision"] == pytest.approx(3 / 4)
+    assert metrics["same_transition_recall"] == pytest.approx(3 / 4)
+    assert metrics["same_transition_f1"] == pytest.approx(3 / 4)
+    assert metrics["alternate_transition_support"] == 2
+    assert metrics["alternate_transition_predicted_positive_count"] == 2
+    assert metrics["alternate_transition_accuracy"] == pytest.approx(2 / 3)
+    assert metrics["alternate_transition_precision"] == pytest.approx(1 / 2)
+    assert metrics["alternate_transition_recall"] == pytest.approx(1 / 2)
+    assert metrics["alternate_transition_f1"] == pytest.approx(1 / 2)
 
 
 def test_transitions_do_not_bridge_missing_unknown_targets():
@@ -242,6 +274,27 @@ def test_undefined_transition_ratios_are_json_safe_nulls_with_support_counts():
     assert metrics["same_transition_f1"] is None
     assert metrics["alternate_transition_support"] == 1
     assert metrics["alternate_transition_f1"] == 1.0
+
+
+def test_zero_overlap_transition_f1_is_zero_for_both_positive_views():
+    frame = pd.DataFrame(
+        {
+            "chart_id": ["a", "a", "a"],
+            "arrow_index": [0, 1, 2],
+            "label": [0, 0, 1],
+            "prob_right": [0.1, 0.9, 0.9],
+        }
+    )
+
+    metrics = compute_metrics(frame)
+
+    for view in ("same", "alternate"):
+        assert metrics[f"{view}_transition_support"] == 1
+        assert metrics[f"{view}_transition_predicted_positive_count"] == 1
+        assert metrics[f"{view}_transition_true_positive_count"] == 0
+        assert metrics[f"{view}_transition_precision"] == 0.0
+        assert metrics[f"{view}_transition_recall"] == 0.0
+        assert metrics[f"{view}_transition_f1"] == 0.0
 
 
 @pytest.mark.parametrize(
@@ -284,6 +337,85 @@ def test_metrics_reject_empty_frames_and_invalid_calibration_count():
         compute_metrics(valid, n_calibration_bins=0)
 
 
+def test_metrics_accept_only_explicit_minimal_or_complete_canonical_schemas():
+    minimal = pd.DataFrame(
+        {
+            "chart_id": ["a", "a"],
+            "label": [0, 1],
+            "prob_right": [0.1, 0.9],
+            "prediction": [0, 1],
+            "arrow_index": [0, 1],
+        }
+    )
+
+    assert compute_metrics(minimal)["transition_count"] == 1
+    for extra in (
+        {"seed": [1, 1]},
+        {"panel": [0, 1]},
+        {"evaluation_mode": ["teacher_forced"] * 2},
+        {"unexpected": ["value"] * 2},
+    ):
+        with pytest.raises(ValueError, match="minimal.*canonical"):
+            compute_metrics(minimal.assign(**extra))
+
+    canonical = records_to_frame([_record()])
+    with pytest.raises(ValueError, match="minimal.*canonical"):
+        compute_metrics(canonical.drop(columns=["mode"]))
+    with pytest.raises(ValueError, match="minimal.*canonical"):
+        compute_metrics(canonical.assign(unexpected="value"))
+
+
+def test_minimal_metrics_reject_duplicate_chart_arrow_coordinates():
+    duplicated = pd.DataFrame(
+        {
+            "chart_id": ["a", "a"],
+            "arrow_index": [0, 0],
+            "label": [0, 0],
+            "prob_right": [0.1, 0.2],
+        }
+    )
+
+    with pytest.raises(ValueError, match="duplicate chart arrow"):
+        compute_metrics(duplicated)
+
+
+def test_metrics_strictly_validate_complete_frames_from_direct_callers():
+    base = _record()
+    full = records_to_frame([base, replace(base, model_id="checkpoint-b")])
+
+    invalid_mode = full.copy()
+    invalid_mode.loc[0, "mode"] = "single"
+    with pytest.raises(ValueError, match="mode"):
+        compute_metrics(invalid_mode)
+
+    duplicated = pd.concat([full.iloc[[0]], full.iloc[[0]]], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate prediction key"):
+        compute_metrics(duplicated)
+
+    inconsistent = full.copy()
+    inconsistent.loc[1, "level"] = 15
+    with pytest.raises(ValueError, match="chart metadata"):
+        compute_metrics(inconsistent)
+
+
+def test_slices_require_and_strictly_validate_complete_canonical_frames():
+    minimal = pd.DataFrame(
+        {"chart_id": ["a"], "label": [0], "prob_right": [0.1]}
+    )
+    with pytest.raises(ValueError, match="canonical"):
+        compute_slices(minimal)
+
+    canonical = records_to_frame([_record()])
+    duplicated = pd.concat([canonical, canonical], ignore_index=True)
+    with pytest.raises(ValueError, match="duplicate prediction key"):
+        compute_slices(duplicated)
+
+    invalid_runtime = canonical.copy()
+    invalid_runtime.loc[0, "runtime_seconds"] = np.inf
+    with pytest.raises(ValueError, match="finite"):
+        compute_slices(invalid_runtime)
+
+
 def test_prediction_record_is_frozen_and_frame_has_one_shared_typed_schema():
     record = _record()
 
@@ -318,7 +450,7 @@ def test_prediction_record_is_frozen_and_frame_has_one_shared_typed_schema():
     }
 
 
-def test_prediction_key_distinguishes_seed_family_checkpoint_stage_and_panel():
+def test_prediction_key_distinguishes_experiment_identity_but_not_panel():
     base = _record(evaluation_mode="realistic")
     variants = [
         base,
@@ -327,7 +459,6 @@ def test_prediction_key_distinguishes_seed_family_checkpoint_stage_and_panel():
         replace(base, model_id="checkpoint-b"),
         replace(base, evaluation_mode="cold_start"),
         replace(base, post_tactics=True),
-        replace(base, panel=2),
     ]
 
     frame = records_to_frame(variants)
@@ -341,10 +472,18 @@ def test_prediction_key_distinguishes_seed_family_checkpoint_stage_and_panel():
         "post_tactics",
         "chart_id",
         "arrow_index",
-        "panel",
     )
     with pytest.raises(ValueError, match="duplicate prediction key"):
         records_to_frame([base, base])
+    with pytest.raises(ValueError, match="duplicate prediction key"):
+        records_to_frame([base, replace(base, panel=2)])
+
+
+def test_panel_is_consistent_arrow_metadata_across_experiments():
+    base = _record()
+
+    with pytest.raises(ValueError, match="arrow metadata: panel"):
+        records_to_frame([base, replace(base, seed=8, panel=2)])
 
 
 @pytest.mark.parametrize(
@@ -526,6 +665,10 @@ def test_writer_sorts_and_emits_byte_reproducible_lf_json_safe_artifacts(
         "predictions_sha256": "wrong",
         "metrics_sha256": "wrong",
         "slices_sha256": "wrong",
+        "prediction_columns": ["wrong"],
+        "prediction_key_columns": ["wrong"],
+        "prediction_schema": [{"name": "wrong"}],
+        "prediction_schema_sha256": "wrong",
         "checksums": {"predictions.csv": "wrong"},
     }
 
@@ -567,6 +710,15 @@ def test_writer_sorts_and_emits_byte_reproducible_lf_json_safe_artifacts(
     assert metadata["chart_count"] == 2
     assert metadata["experiment"] == "unit-test"
     assert metadata["prediction_key_columns"] == list(PREDICTION_KEY_COLUMNS)
+    assert metadata["prediction_schema"] == list(PREDICTION_SCHEMA)
+    assert metadata["prediction_schema_sha256"] == hashlib.sha256(
+        json.dumps(
+            list(PREDICTION_SCHEMA),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
     for filename in ("predictions.csv", "metrics.json", "slices.csv"):
         assert metadata["checksums"][filename] == hashlib.sha256(
             (first / filename).read_bytes()
@@ -576,6 +728,76 @@ def test_writer_sorts_and_emits_byte_reproducible_lf_json_safe_artifacts(
     assert metadata["slices_sha256"] == metadata["checksums"]["slices.csv"]
     assert result == metadata
     assert str(evaluation_repository.resolve()) not in json.dumps(metadata)
+
+
+def test_prediction_schema_drives_lossless_typed_csv_round_trip(
+    evaluation_repository,
+):
+    output = evaluation_repository / "typed-evaluation"
+    records = [
+        _record(
+            chart_id="a",
+            model_family="lightgbm",
+            model_id="suite-a",
+            seed=None,
+            action="hold_start",
+            multihit=True,
+            active_hold=False,
+            bracketable=True,
+            runtime_seconds=0.0,
+        ),
+        _record(
+            chart_id="b",
+            seed=7,
+            multihit=False,
+            active_hold=True,
+            bracketable=False,
+            prob_right=0.75,
+            prediction=1,
+            label=1,
+            runtime_seconds=1.25,
+        ),
+    ]
+
+    write_evaluation(records, output)
+
+    metadata = json.loads((output / "metadata.json").read_text(encoding="utf-8"))
+    schema = metadata["prediction_schema"]
+    assert [column["name"] for column in schema] == list(PREDICTION_COLUMNS)
+    assert all(
+        set(column) == {"name", "logical_type", "nullable", "domain", "csv"}
+        and column["domain"]
+        and set(column["csv"]) == {"pandas_dtype", "null_token"}
+        for column in schema
+    )
+    by_name = {column["name"]: column for column in schema}
+    assert by_name["seed"] == {
+        "name": "seed",
+        "logical_type": "integer",
+        "nullable": True,
+        "domain": {"minimum": 0},
+        "csv": {"pandas_dtype": "Int64", "null_token": ""},
+    }
+    assert [name for name, column in by_name.items() if column["nullable"]] == [
+        "seed"
+    ]
+    assert by_name["mode"]["domain"] == {"enum": ["singles", "doubles"]}
+    assert by_name["post_tactics"]["domain"] == {"enum": [False, True]}
+
+    round_trip = pd.read_csv(
+        output / "predictions.csv",
+        dtype={column["name"]: column["csv"]["pandas_dtype"] for column in schema},
+        keep_default_na=True,
+    )
+    expected = records_to_frame(records).sort_values(
+        list(PREDICTION_KEY_COLUMNS), kind="stable", na_position="first"
+    ).reset_index(drop=True)
+    assert round_trip["seed"].tolist()[0] is pd.NA
+    for column in PREDICTION_COLUMNS:
+        if column == "seed":
+            assert round_trip[column].tolist()[1:] == expected[column].tolist()[1:]
+        else:
+            assert round_trip[column].tolist() == expected[column].tolist()
 
 
 def test_writer_is_immutable_without_rebuild_and_rebuilds_owned_output(
@@ -642,6 +864,46 @@ def test_writer_failure_cleans_its_stage_and_preserves_installed_output(
     assert not (output.parent / f".{output.name}.backup").exists()
 
 
+def test_writer_reports_committed_success_when_old_backup_cleanup_is_deferred(
+    evaluation_repository, monkeypatch
+):
+    output = evaluation_repository / "evaluation"
+    backup = output.parent / f".{output.name}.backup"
+    write_evaluation(_writer_records(), output)
+    old = {path.name: path.read_bytes() for path in output.iterdir()}
+    original_rmtree = artifact_primitives.shutil.rmtree
+    failed = False
+
+    def fail_first_backup_cleanup(path, *args, **kwargs):
+        nonlocal failed
+        if Path(path).name == backup.name and not failed:
+            failed = True
+            raise OSError("injected committed cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(
+        artifact_primitives.shutil, "rmtree", fail_first_backup_cleanup
+    )
+
+    metadata = write_evaluation(
+        [_record(chart_id="replacement", chart_length=1)],
+        output,
+        rebuild=True,
+    )
+
+    assert metadata["record_count"] == 1
+    assert pd.read_csv(output / "predictions.csv")["chart_id"].tolist() == [
+        "replacement"
+    ]
+    assert {path.name: path.read_bytes() for path in backup.iterdir()} == old
+
+    write_evaluation(
+        [_record(chart_id="final", chart_length=1)], output, rebuild=True
+    )
+    assert pd.read_csv(output / "predictions.csv")["chart_id"].tolist() == ["final"]
+    assert not backup.exists()
+
+
 def test_writer_fails_fast_when_the_per_output_lock_is_held(evaluation_repository):
     output = evaluation_repository / "evaluation"
 
@@ -669,6 +931,33 @@ def test_writer_rejects_outputs_outside_repository_and_symlink_escapes(
         write_evaluation(_writer_records(), link / "evaluation")
     with pytest.raises(ValueError, match="strictly below repository root"):
         write_evaluation(_writer_records(), evaluation_repository)
+
+
+def test_writer_uses_pinned_parent_inode_after_path_is_rebound(
+    evaluation_repository, monkeypatch
+):
+    safe_parent = evaluation_repository / "safe-parent"
+    safe_parent.mkdir()
+    outside_parent = evaluation_repository.parent / "outside-parent"
+    outside_parent.mkdir()
+    alias = evaluation_repository / "output-parent"
+    alias.symlink_to(safe_parent, target_is_directory=True)
+    original_output_lock_at = evaluation._output_lock_at
+
+    @contextmanager
+    def rebind_before_lock(parent_fd, output_name):
+        alias.unlink()
+        alias.symlink_to(outside_parent, target_is_directory=True)
+        with original_output_lock_at(parent_fd, output_name):
+            yield
+
+    monkeypatch.setattr(evaluation, "_output_lock_at", rebind_before_lock)
+
+    write_evaluation(_writer_records(), alias / "evaluation")
+
+    assert (safe_parent / "evaluation" / "metadata.json").is_file()
+    assert not (outside_parent / "evaluation").exists()
+    assert not list(outside_parent.glob(".evaluation.staging-*"))
 
 
 def test_writer_rejects_non_json_metadata_and_absolute_paths(evaluation_repository):
