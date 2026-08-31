@@ -99,6 +99,54 @@ def test_builder_refuses_unrequested_overwrite_and_rebuilds_explicitly(
     assert len(load_manifest(config.output_root)) == 1
 
 
+def test_failed_rebuild_cleans_owned_staging_and_allows_retry(
+    write_chart, tmp_path, monkeypatch
+):
+    source = tmp_path / "source"
+    write_chart("source/101824/song_S10_ARCADE.csv")
+    output = tmp_path / "dataset-v1"
+    config = DatasetBuildConfig(source, output, rebuild=True)
+    build_canonical_dataset(config)
+    sentinel = output / "sentinel.txt"
+    sentinel.write_text("old output", encoding="utf-8")
+    staged = output.with_name(f"{output.name}.staging")
+    backup = output.with_name(f".{output.name}.backup")
+    original_rename = Path.rename
+
+    def fail_staged_install(self, target):
+        if self == staged and Path(target) == output:
+            raise OSError("injected staged install failure")
+        return original_rename(self, target)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "rename", fail_staged_install)
+        with pytest.raises(OSError, match="injected staged install failure"):
+            build_canonical_dataset(config)
+
+    assert sentinel.read_text(encoding="utf-8") == "old output"
+    assert not staged.exists()
+    assert not backup.exists()
+
+    build_canonical_dataset(config)
+    assert not sentinel.exists()
+    assert len(load_manifest(output)) == 1
+
+
+def test_builder_never_removes_preexisting_staging(write_chart, tmp_path):
+    source = tmp_path / "source"
+    write_chart("source/101824/song_S10_ARCADE.csv")
+    output = tmp_path / "dataset-v1"
+    staged = output.with_name(f"{output.name}.staging")
+    staged.mkdir()
+    sentinel = staged / "belongs-to-another-invocation.txt"
+    sentinel.write_text("preserve", encoding="utf-8")
+
+    with pytest.raises(FileExistsError, match="staging output already exists"):
+        build_canonical_dataset(DatasetBuildConfig(source, output))
+
+    assert sentinel.read_text(encoding="utf-8") == "preserve"
+
+
 def test_unchanged_inputs_reproduce_byte_identical_files(write_chart, tmp_path):
     source = tmp_path / "source"
     write_chart("source/101824/song_S10_ARCADE.csv")
@@ -107,6 +155,36 @@ def test_unchanged_inputs_reproduce_byte_identical_files(write_chart, tmp_path):
 
     build_canonical_dataset(DatasetBuildConfig(source, first))
     build_canonical_dataset(DatasetBuildConfig(source, second))
+
+    assert _files_below(first) == _files_below(second)
+
+
+def test_equivalent_source_trees_in_different_checkouts_are_byte_identical(tmp_path):
+    def write_equivalent_tree(checkout):
+        source = checkout / "source"
+        chart = source / "101824/song_S10_ARCADE.csv"
+        chart.parent.mkdir(parents=True)
+        pd.DataFrame(
+            {
+                "Time": [1.0, 2.0],
+                "Beat": [1.0, 2.0],
+                "Line": ["`10000", "`00001"],
+                "Line with active holds": ["`10000", "`00001"],
+                "Limb annotation": ["l", "r"],
+                "Metadata": [
+                    json.dumps(
+                        {"TITLE": "Song", "ARTIST": "Artist", "METER": "10"}
+                    ),
+                    "",
+                ],
+            }
+        ).to_csv(chart, index=False)
+        output = checkout / "dataset-v1"
+        build_canonical_dataset(DatasetBuildConfig(source, output))
+        return output
+
+    first = write_equivalent_tree(tmp_path / "checkout-a")
+    second = write_equivalent_tree(tmp_path / "checkout-b")
 
     assert _files_below(first) == _files_below(second)
 
@@ -127,6 +205,20 @@ def test_nested_output_and_exclude_directories_are_not_discovered(write_chart, t
     assert load_manifest(output)["source_path"].tolist() == [
         "101824/kept_S10_ARCADE.csv"
     ]
+
+
+def test_source_symlink_cannot_escape_resolved_source_root(write_chart, tmp_path):
+    source = tmp_path / "source"
+    outside = write_chart("outside/101824/outside_S10_ARCADE.csv")
+    escaped = source / "101824/escaped_S10_ARCADE.csv"
+    escaped.parent.mkdir(parents=True)
+    escaped.symlink_to(outside)
+
+    with pytest.raises(ValueError) as error:
+        build_canonical_dataset(DatasetBuildConfig(source, tmp_path / "dataset-v1"))
+
+    assert "101824/escaped_S10_ARCADE.csv" in str(error.value)
+    assert "resolves outside source root" in str(error.value)
 
 
 def test_builder_preserves_atomic_replacement_symlink_guard(write_chart, tmp_path):
@@ -239,6 +331,31 @@ def test_group_split_assignment_has_literal_seeded_result_and_rounding():
         "song-8": "train",
         "song-9": "train",
     }
+
+
+@pytest.mark.parametrize(
+    ("size", "expected_counts"),
+    [
+        (0, {}),
+        (1, {"train": 1}),
+        (2, {"train": 1, "test": 1}),
+        (3, {"train": 2, "test": 1}),
+        (4, {"train": 3, "val": 1}),
+    ],
+)
+def test_small_group_counts_follow_python_round_and_may_leave_empty_splits(
+    size, expected_counts
+):
+    assignments = assign_group_splits(
+        [f"song-{index}" for index in range(size)], 260831
+    )
+    actual_counts = {
+        split: list(assignments.values()).count(split)
+        for split in ("train", "val", "test")
+        if split in assignments.values()
+    }
+
+    assert actual_counts == expected_counts
 
 
 @pytest.mark.parametrize(

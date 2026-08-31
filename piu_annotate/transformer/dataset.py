@@ -8,6 +8,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import unicodedata
 
@@ -117,7 +118,11 @@ def assign_group_splits(
     seed: int,
     ratios: tuple[float, float, float] = DEFAULT_RATIOS,
 ) -> dict[str, str]:
-    """Assign immutable song groups to deterministic train/val/test splits."""
+    """Assign immutable song groups to deterministic train/val/test splits.
+
+    Counts use Python ``round`` independently for train and validation, so
+    small datasets may legitimately have empty validation or test splits.
+    """
     ratios = tuple(float(value) for value in ratios)
     if len(ratios) != 3 or any(value < 0 for value in ratios):
         raise ValueError("ratios must contain three nonnegative values")
@@ -145,19 +150,29 @@ def _path_is_below(path: Path, directory: Path) -> bool:
 
 
 def _discover_sources(source_root: Path, output_root: Path) -> list[Path]:
-    output = output_root.resolve()
+    output = output_root.absolute()
     generated_roots = (
         output,
         output.with_name(f"{output.name}.staging"),
         output.with_name(f".{output.name}.backup"),
     )
+    resolved_generated_roots = tuple(root.resolve() for root in generated_roots)
     discovered = []
     for path in source_root.rglob("*.csv"):
         relative = path.relative_to(source_root)
-        resolved = path.resolve()
         if "exclude" in relative.parts:
             continue
-        if any(_path_is_below(resolved, root) for root in generated_roots):
+        if any(_path_is_below(path.absolute(), root) for root in generated_roots):
+            continue
+        resolved = path.resolve()
+        if not _path_is_below(resolved, source_root):
+            raise _chart_error(
+                relative.as_posix(),
+                f"source path resolves outside source root: {resolved}",
+            )
+        if any(
+            _path_is_below(resolved, root) for root in resolved_generated_roots
+        ):
             continue
         discovered.append(path)
     return sorted(discovered, key=lambda path: path.relative_to(source_root).as_posix())
@@ -491,8 +506,7 @@ def _distribution(manifest: pd.DataFrame) -> dict:
     return output
 
 
-def build_canonical_dataset(config: DatasetBuildConfig) -> dict:
-    """Validate sources and atomically install a deterministic dataset snapshot."""
+def _build_canonical_dataset(config: DatasetBuildConfig) -> dict:
     if not isinstance(config, DatasetBuildConfig):
         raise TypeError("config must be a DatasetBuildConfig")
     source_root = config.source_root.resolve()
@@ -505,8 +519,6 @@ def build_canonical_dataset(config: DatasetBuildConfig) -> dict:
     output_root.parent.mkdir(parents=True, exist_ok=True)
     staged_root = output_root.with_name(f"{output_root.name}.staging")
     backup_root = output_root.with_name(f".{output_root.name}.backup")
-    if staged_root.exists() or staged_root.is_symlink():
-        raise FileExistsError(f"staging output already exists: {staged_root}")
     if backup_root.exists() or backup_root.is_symlink():
         raise FileExistsError(f"backup already exists: {backup_root}")
 
@@ -576,7 +588,6 @@ def build_canonical_dataset(config: DatasetBuildConfig) -> dict:
         [details[0] for details in group_details.values()], config.seed, config.ratios
     )
 
-    staged_root.mkdir()
     (staged_root / "audits").mkdir()
     for split in ("train", "val", "test"):
         for mode in ("singles", "doubles"):
@@ -671,7 +682,7 @@ def build_canonical_dataset(config: DatasetBuildConfig) -> dict:
     ]
     metadata = {
         "schema_version": SCHEMA_VERSION,
-        "source_root": source_root.as_posix(),
+        "source_root": config.source_root.name or ".",
         "seed": config.seed,
         "split_ratios": {
             "train": config.ratios[0],
@@ -715,6 +726,28 @@ def build_canonical_dataset(config: DatasetBuildConfig) -> dict:
     result = dict(metadata)
     result["dataset_checksum"] = checksum
     return result
+
+
+def build_canonical_dataset(config: DatasetBuildConfig) -> dict:
+    """Validate sources and atomically install a deterministic dataset snapshot."""
+    if not isinstance(config, DatasetBuildConfig):
+        raise TypeError("config must be a DatasetBuildConfig")
+    output_root = config.output_root.absolute()
+    output_root.parent.mkdir(parents=True, exist_ok=True)
+    staged_root = output_root.with_name(f"{output_root.name}.staging")
+    if staged_root.exists() or staged_root.is_symlink():
+        raise FileExistsError(f"staging output already exists: {staged_root}")
+    staged_root.mkdir()
+    try:
+        return _build_canonical_dataset(config)
+    except BaseException as error:
+        if staged_root.is_symlink() or (staged_root.exists() and not staged_root.is_dir()):
+            raise RuntimeError(
+                f"owned staging path changed type during failed build: {staged_root}"
+            ) from error
+        if staged_root.exists():
+            shutil.rmtree(staged_root)
+        raise
 
 
 __all__ = [
