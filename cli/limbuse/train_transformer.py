@@ -13,8 +13,8 @@ from piu_annotate.transformer.dataset import (
     LengthBucketBatchSampler,
     ManifestSequenceDataset,
     collate_sequences,
-    dataset_checksum,
     fit_normalization,
+    precomputed_dataset_checksum,
 )
 from piu_annotate.transformer.model import LimbTransformer, LimbTransformerConfig
 from piu_annotate.transformer.training import (
@@ -22,6 +22,23 @@ from piu_annotate.transformer.training import (
     seed_everything,
     train_model,
 )
+
+
+def _nonnegative_int(value: str) -> int:
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be an integer") from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return parsed
+
+
+def _positive_int(value: str) -> int:
+    parsed = _nonnegative_int(value)
+    if parsed == 0:
+        raise argparse.ArgumentTypeError("must be positive")
+    return parsed
 
 
 def _training_device(value: str) -> torch.device:
@@ -39,13 +56,24 @@ def _training_device(value: str) -> torch.device:
         raise RuntimeError("CUDA training requested but CUDA is unavailable")
     if device.index < 0 or device.index >= torch.cuda.device_count():
         raise ValueError(f"CUDA device index is unavailable: {device.index}")
-    name = torch.cuda.get_device_name(device.index)
-    if "A100" not in name.upper():
-        raise RuntimeError(
-            f"CUDA transformer training requires an A100; cuda:{device.index} is {name}"
-        )
-    if not torch.cuda.is_bf16_supported():
-        raise RuntimeError("selected A100 does not report BF16 support")
+    with torch.cuda.device(device.index):
+        name = torch.cuda.get_device_name(device)
+        capability = torch.cuda.get_device_capability(device)
+        bf16_supported = torch.cuda.is_bf16_supported()
+        if device.index == 3:
+            raise RuntimeError(
+                "cuda:3 is reserved for the host display and must not be used for A100 training"
+            )
+        if "A100" not in name.upper():
+            raise RuntimeError(
+                f"CUDA transformer training requires an A100; cuda:{device.index} is {name}"
+            )
+        if capability != (8, 0):
+            raise RuntimeError(
+                f"selected A100 has unexpected CUDA capability {capability!r}"
+            )
+        if not bf16_supported:
+            raise RuntimeError("selected A100 does not report BF16 support")
     return device
 
 
@@ -82,10 +110,10 @@ def main(argv=None):
         choices=("singles", "doubles"),
         default="singles",
     )
-    parser.add_argument("--seed", type=int, default=260831)
+    parser.add_argument("--seed", type=_nonnegative_int, default=260831)
     parser.add_argument("--device", default="cuda:0")
     parser.add_argument("--resume", action="store_true")
-    parser.add_argument("--smoke_batches", type=int)
+    parser.add_argument("--smoke_batches", type=_positive_int)
     namespace = parser.parse_args(argv)
 
     device = _training_device(namespace.device)
@@ -113,7 +141,7 @@ def main(argv=None):
         namespace.seed,
         shuffle=False,
     )
-    checksum = dataset_checksum(namespace.dataset_root)
+    checksum = precomputed_dataset_checksum(namespace.dataset_root)
     seed_everything(namespace.seed)
     model = LimbTransformer(LimbTransformerConfig(namespace.singles_or_doubles))
     result = train_model(

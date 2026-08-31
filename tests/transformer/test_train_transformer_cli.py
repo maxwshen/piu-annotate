@@ -1,10 +1,21 @@
 import json
+import builtins
+import os
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
-from cli.limbuse.train_transformer import main
-from piu_annotate.transformer.dataset import DatasetBuildConfig, build_canonical_dataset
+from cli.limbuse.train_transformer import _training_device, main
+from piu_annotate.transformer.dataset import (
+    DatasetBuildConfig,
+    ManifestSequenceDataset,
+    build_canonical_dataset,
+    dataset_checksum,
+    fit_normalization,
+    load_manifest_split,
+    precomputed_dataset_checksum,
+)
 import piu_annotate.transformer.training as training
 
 
@@ -35,9 +46,68 @@ def tiny_canonical_dataset(tmp_path):
         _write_source(source / "010126" / f"song_{index}_S10.csv", index)
     output = tmp_path / "dataset"
     build_canonical_dataset(
-        DatasetBuildConfig(source, output, seed=17, ratios=(0.5, 0.5, 0.0))
+        DatasetBuildConfig(source, output, seed=17, ratios=(0.5, 0.25, 0.25))
     )
     return output
+
+
+@pytest.fixture
+def forbid_test_chart_access(tiny_canonical_dataset, monkeypatch):
+    forbidden = (tiny_canonical_dataset / "charts" / "test").resolve()
+    expected_identity = dataset_checksum(tiny_canonical_dataset)
+    real_open = builtins.open
+    real_path_open = Path.open
+    real_stat = os.stat
+    real_lstat = os.lstat
+
+    def is_forbidden(value):
+        if isinstance(value, int):
+            return False
+        try:
+            candidate = Path(os.fspath(value)).absolute()
+            candidate.relative_to(forbidden)
+            return True
+        except (TypeError, ValueError):
+            return False
+
+    def guarded_open(file, *args, **kwargs):
+        if is_forbidden(file):
+            raise AssertionError(f"training touched test chart: {file}")
+        return real_open(file, *args, **kwargs)
+
+    def guarded_path_open(path, *args, **kwargs):
+        if is_forbidden(path):
+            raise AssertionError(f"training touched test chart: {path}")
+        return real_path_open(path, *args, **kwargs)
+
+    def guarded_stat(path, *args, **kwargs):
+        if is_forbidden(path):
+            raise AssertionError(f"training statted test chart: {path}")
+        return real_stat(path, *args, **kwargs)
+
+    def guarded_lstat(path, *args, **kwargs):
+        if is_forbidden(path):
+            raise AssertionError(f"training lstatted test chart: {path}")
+        return real_lstat(path, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", guarded_open)
+    monkeypatch.setattr(Path, "open", guarded_path_open)
+    monkeypatch.setattr(os, "stat", guarded_stat)
+    monkeypatch.setattr(os, "lstat", guarded_lstat)
+    return forbidden, expected_identity
+
+
+def test_training_identity_and_selected_manifest_never_access_test_chart_files(
+    tiny_canonical_dataset, forbid_test_chart_access
+):
+    _, expected = forbid_test_chart_access
+
+    assert precomputed_dataset_checksum(tiny_canonical_dataset) == expected
+    selected = load_manifest_split(tiny_canonical_dataset, "train", "singles")
+    assert set(selected["split"]) == {"train"}
+    dataset = ManifestSequenceDataset(tiny_canonical_dataset, "train", "singles")
+    stats = fit_normalization([dataset[index] for index in range(len(dataset))])
+    assert len(stats.mean) == 4
 
 
 def test_cli_help_lists_only_the_training_surface(capsys):
@@ -57,8 +127,74 @@ def test_cli_help_lists_only_the_training_surface(capsys):
         assert argument in help_text
 
 
+def test_cli_rejects_negative_seed_during_argument_parsing(capsys):
+    with pytest.raises(SystemExit, match="2"):
+        main(["--seed", "-1", "--device", "cpu"])
+    assert "nonnegative" in capsys.readouterr().err
+
+
+def test_cuda_validation_queries_the_explicit_selected_device(monkeypatch):
+    active = []
+    queries = []
+    names = {
+        1: "NVIDIA L40S",
+        3: "NVIDIA A100-SXM4-80GB",
+        4: "NVIDIA A100-SXM4-80GB",
+    }
+
+    class SelectedDevice:
+        def __init__(self, index):
+            self.index = index
+
+        def __enter__(self):
+            active.append(self.index)
+
+        def __exit__(self, *args):
+            active.pop()
+
+    def selected_index(value):
+        return value.index if hasattr(value, "index") else value
+
+    def get_name(value):
+        index = selected_index(value)
+        queries.append(("name", index, tuple(active)))
+        return names[index]
+
+    def get_capability(value):
+        index = selected_index(value)
+        queries.append(("capability", index, tuple(active)))
+        return (8, 0) if index in {3, 4} else (8, 9)
+
+    def bf16_supported():
+        queries.append(("bf16", active[-1], tuple(active)))
+        return active[-1] in {3, 4}
+
+    monkeypatch.setattr("torch.cuda.is_available", lambda: True)
+    monkeypatch.setattr("torch.cuda.device_count", lambda: 5)
+    monkeypatch.setattr("torch.cuda.device", SelectedDevice)
+    monkeypatch.setattr("torch.cuda.get_device_name", get_name)
+    monkeypatch.setattr("torch.cuda.get_device_capability", get_capability)
+    monkeypatch.setattr("torch.cuda.is_bf16_supported", bf16_supported)
+
+    assert _training_device("cuda:4").index == 4
+    assert {kind for kind, index, selected in queries if index == 4} == {
+        "name",
+        "capability",
+        "bf16",
+    }
+    assert all(selected == (index,) for _, index, selected in queries)
+    with pytest.raises(RuntimeError, match="A100"):
+        _training_device("cuda:1")
+    with pytest.raises(RuntimeError, match="cuda:3"):
+        _training_device("cuda:3")
+
+
 def test_tiny_cpu_cli_smoke_writes_reloadable_best_and_last(
-    tiny_canonical_dataset, tmp_path, monkeypatch, capsys
+    tiny_canonical_dataset,
+    forbid_test_chart_access,
+    tmp_path,
+    monkeypatch,
+    capsys,
 ):
     monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
     output = tmp_path / "artifacts" / "transformers" / "smoke"

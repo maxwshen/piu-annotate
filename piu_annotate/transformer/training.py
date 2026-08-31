@@ -7,7 +7,10 @@ from contextlib import contextmanager, nullcontext
 import csv
 import errno
 import fcntl
+import hashlib
 import importlib.metadata
+import itertools
+import json
 import math
 import numbers
 import os
@@ -35,6 +38,10 @@ from .model import (
 os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 CHECKPOINT_SCHEMA_VERSION = "limbuse-transformer-checkpoint-v1"
+SCHEDULE_PLAN_SCHEMA_VERSION = "limbuse-transformer-schedule-plan-v1"
+EPOCH_TRANSACTION_SCHEMA_VERSION = "limbuse-transformer-epoch-transaction-v1"
+_EPOCH_TRANSACTION_NAME = ".epoch-transaction"
+_EPOCH_ARTIFACTS = ("history.csv", "best.pt", "last.pt")
 
 
 @dataclass(frozen=True)
@@ -228,12 +235,17 @@ def compute_losses(
             f"known label at index {index} must be 0 (left) or 1 (right)"
         )
     safe_labels = labels.to(torch.long)
-    # Keep a zero-gradient edge to every head without allowing arbitrary
-    # unknown/padded values (including NaN/Inf) to enter the numeric objective.
-    zero = sum(
-        (torch.nan_to_num(item).sum() * 0.0 for item in logits),
-        output.teacher_logits.new_zeros(()),
-    )
+    def absent_objective() -> torch.Tensor:
+        # Deliberately independent of every logit.  It remains differentiable
+        # for direct callers, while train_epoch skips zero-target batches before
+        # backward so this leaf is never used for an optimizer update.
+        return torch.zeros(
+            (),
+            dtype=output.teacher_logits.dtype,
+            device=output.teacher_logits.device,
+            requires_grad=True,
+        )
+
     target_count = int(known_real.sum().item())
     if target_count:
         targets = safe_labels[known_real]
@@ -246,8 +258,8 @@ def compute_losses(
             (output.direct_logits[known_real].argmax(dim=-1) == targets).sum().item()
         )
     else:
-        teacher = zero
-        direct = zero
+        teacher = absent_objective()
+        direct = absent_objective()
         teacher_correct = 0
         direct_correct = 0
 
@@ -263,7 +275,7 @@ def compute_losses(
             (selected.argmax(dim=-1) == transition_targets).sum().item()
         )
     else:
-        transition = zero
+        transition = absent_objective()
         transition_correct = 0
 
     selected_config = config if config is not None else TrainingConfig()
@@ -306,8 +318,8 @@ def build_scheduler(
         raise TypeError("optimizer must be a torch optimizer")
     if isinstance(total_updates, bool) or not isinstance(total_updates, int):
         raise TypeError("total_updates must be an integer")
-    if total_updates <= 0:
-        raise ValueError("total_updates must be positive")
+    if total_updates < 0:
+        raise ValueError("total_updates must be nonnegative")
     if isinstance(warmup_fraction, bool) or not isinstance(
         warmup_fraction, numbers.Real
     ):
@@ -321,6 +333,8 @@ def build_scheduler(
     decay_updates = total_updates - warmup_updates
 
     def multiplier(update_index: int) -> float:
+        if total_updates == 0:
+            return 0.0
         if update_index >= total_updates:
             return 0.0
         if update_index < warmup_updates:
@@ -331,6 +345,220 @@ def build_scheduler(
         return 0.5 * (1.0 + math.cos(math.pi * progress))
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, multiplier)
+
+
+def _schedule_hash(plan_without_hash: dict) -> str:
+    encoded = json.dumps(
+        plan_without_hash,
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _validated_schedule_plan(plan) -> dict:
+    if not isinstance(plan, dict):
+        raise ValueError("schedule plan must be a dictionary")
+    required = {
+        "schema_version",
+        "loader_kind",
+        "max_epochs",
+        "planned_epochs",
+        "smoke_batches",
+        "smoke_semantics",
+        "epochs",
+        "total_updates",
+        "plan_hash",
+    }
+    if set(plan) != required:
+        raise ValueError("schedule plan has an invalid top-level schema")
+    if plan["schema_version"] != SCHEDULE_PLAN_SCHEMA_VERSION:
+        raise ValueError("schedule plan schema is incompatible")
+    without_hash = {key: value for key, value in plan.items() if key != "plan_hash"}
+    if plan["plan_hash"] != _schedule_hash(without_hash):
+        raise ValueError("schedule plan hash mismatch")
+    for name in ("max_epochs", "planned_epochs", "total_updates"):
+        value = plan[name]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"schedule plan {name} must be a nonnegative integer")
+    if plan["max_epochs"] <= 0:
+        raise ValueError("schedule plan max_epochs must be positive")
+    if plan["loader_kind"] not in {"indexed", "prebatched", "standalone"}:
+        raise ValueError("schedule plan loader_kind is invalid")
+    if plan["smoke_semantics"] != "one_capped_epoch_per_run":
+        raise ValueError("schedule plan smoke semantics are invalid")
+    _validated_smoke_batches(plan["smoke_batches"])
+    if plan["smoke_batches"] is None:
+        pass
+    if not isinstance(plan["epochs"], list):
+        raise ValueError("schedule plan epochs must be a list")
+    updates = 0
+    for expected_epoch, epoch in enumerate(plan["epochs"]):
+        if not isinstance(epoch, dict) or set(epoch) != {
+            "epoch",
+            "batch_count",
+            "update_count",
+            "batches",
+        }:
+            raise ValueError("schedule plan epoch row has an invalid schema")
+        if epoch["epoch"] != expected_epoch:
+            raise ValueError("schedule plan epochs must be contiguous from zero")
+        if not isinstance(epoch["batches"], list):
+            raise ValueError("schedule plan epoch batches must be a list")
+        for name in ("batch_count", "update_count"):
+            if (
+                isinstance(epoch[name], bool)
+                or not isinstance(epoch[name], int)
+                or epoch[name] < 0
+            ):
+                raise ValueError(f"schedule plan epoch {name} is invalid")
+        if epoch["batch_count"] != len(epoch["batches"]):
+            raise ValueError("schedule plan batch_count does not match batches")
+        update_count = sum(
+            int(batch.get("has_known_target") is True) for batch in epoch["batches"]
+        )
+        if epoch["update_count"] != update_count:
+            raise ValueError("schedule plan update_count does not match batches")
+        for batch in epoch["batches"]:
+            if (
+                not isinstance(batch, dict)
+                or set(batch) != {"indices", "has_known_target"}
+                or not isinstance(batch["indices"], list)
+                or not batch["indices"]
+                or any(
+                    isinstance(index, bool) or not isinstance(index, int) or index < 0
+                    for index in batch["indices"]
+                )
+                or not isinstance(batch["has_known_target"], bool)
+            ):
+                raise ValueError("schedule plan batch has an invalid schema")
+        updates += update_count
+    if plan["loader_kind"] == "standalone":
+        if plan["epochs"] or plan["planned_epochs"] != 0:
+            raise ValueError("standalone schedule plans must not contain epochs")
+    elif plan["planned_epochs"] != len(plan["epochs"]):
+        raise ValueError("schedule plan planned_epochs does not match epochs")
+    elif plan["smoke_batches"] is None and plan["planned_epochs"] != plan["max_epochs"]:
+        raise ValueError("full schedule plan must cover max_epochs")
+    elif plan["smoke_batches"] is not None and plan["planned_epochs"] != 1:
+        raise ValueError("smoke schedule plan must contain exactly one epoch")
+    if plan["loader_kind"] != "standalone" and plan["total_updates"] != updates:
+        raise ValueError("schedule plan total_updates does not match epochs")
+    return plan
+
+
+def _item_has_known_target(item) -> bool:
+    if isinstance(item, dict):
+        if "label_mask" not in item:
+            raise KeyError("schedule planning batch is missing label_mask")
+        label_mask = item["label_mask"]
+        padding_mask = item.get("padding_mask")
+        known = torch.as_tensor(label_mask, dtype=torch.bool)
+        if padding_mask is not None:
+            known = known & ~torch.as_tensor(padding_mask, dtype=torch.bool)
+        return bool(known.any().item())
+    if not hasattr(item, "label_mask"):
+        raise TypeError("schedule planning items must expose label_mask")
+    return bool(np.asarray(item.label_mask, dtype=np.bool_).any())
+
+
+def build_schedule_plan(
+    data_loader,
+    *,
+    max_epochs: int,
+    smoke_batches: int | None,
+) -> dict:
+    """Materialize deterministic batch/update counts for the entire run.
+
+    For a DataLoader this records the exact batch-sampler index lists after
+    ``set_epoch`` and determines whether each planned batch has at least one
+    known target without collating it.  Smoke mode plans one capped epoch.
+    The sampler's incoming epoch is restored before returning.
+    """
+
+    if isinstance(max_epochs, bool) or not isinstance(max_epochs, int):
+        raise TypeError("max_epochs must be an integer")
+    if max_epochs <= 0:
+        raise ValueError("max_epochs must be positive")
+    cap = _validated_smoke_batches(smoke_batches)
+    planned_epoch_count = 1 if cap is not None else max_epochs
+    batch_sampler = getattr(data_loader, "batch_sampler", None)
+    dataset = getattr(data_loader, "dataset", None)
+    sampler_epoch = getattr(batch_sampler, "epoch", None)
+    epochs = []
+    known_cache: dict[int, bool] = {}
+    try:
+        for epoch in range(planned_epoch_count):
+            if batch_sampler is not None and dataset is not None:
+                setter = getattr(batch_sampler, "set_epoch", None)
+                if callable(setter):
+                    setter(epoch)
+                iterator = iter(batch_sampler)
+                if cap is not None:
+                    iterator = itertools.islice(iterator, cap)
+                planned_batches = []
+                for raw_indices in iterator:
+                    indices = [int(index) for index in raw_indices]
+                    if not indices:
+                        raise ValueError("schedule plan contains an empty batch")
+                    known = False
+                    for index in indices:
+                        if index < 0 or index >= len(dataset):
+                            raise ValueError("schedule plan batch index is out of range")
+                        if index not in known_cache:
+                            known_cache[index] = _item_has_known_target(dataset[index])
+                        known = known or known_cache[index]
+                    planned_batches.append(
+                        {"indices": indices, "has_known_target": bool(known)}
+                    )
+                loader_kind = "indexed"
+            else:
+                try:
+                    count = len(data_loader)
+                except TypeError as error:
+                    raise TypeError(
+                        "schedule planning requires an indexed DataLoader or sized prebatched loader"
+                    ) from error
+                limit = min(count, cap) if cap is not None else count
+                planned_batches = []
+                for index in range(limit):
+                    batch = data_loader[index]
+                    planned_batches.append(
+                        {
+                            "indices": [index],
+                            "has_known_target": _item_has_known_target(batch),
+                        }
+                    )
+                loader_kind = "prebatched"
+            epochs.append(
+                {
+                    "epoch": epoch,
+                    "batch_count": len(planned_batches),
+                    "update_count": sum(
+                        int(batch["has_known_target"]) for batch in planned_batches
+                    ),
+                    "batches": planned_batches,
+                }
+            )
+    finally:
+        if sampler_epoch is not None and batch_sampler is not None:
+            setter = getattr(batch_sampler, "set_epoch", None)
+            if callable(setter):
+                setter(sampler_epoch)
+    plan = {
+        "schema_version": SCHEDULE_PLAN_SCHEMA_VERSION,
+        "loader_kind": loader_kind,
+        "max_epochs": max_epochs,
+        "planned_epochs": planned_epoch_count,
+        "smoke_batches": cap,
+        "smoke_semantics": "one_capped_epoch_per_run",
+        "epochs": epochs,
+        "total_updates": sum(epoch["update_count"] for epoch in epochs),
+    }
+    plan["plan_hash"] = _schedule_hash(plan)
+    return _validated_schedule_plan(plan)
 
 
 def _validated_smoke_batches(smoke_batches: int | None) -> int | None:
@@ -451,7 +679,26 @@ def _losses_for_batch(
     missing = [name for name in required if name not in batch]
     if missing:
         raise KeyError(f"batch is missing required field: {missing[0]}")
-    output = model(batch, batch["labels"])
+    labels = batch["labels"]
+    label_mask = batch["label_mask"]
+    padding_mask = batch["padding_mask"]
+    if (
+        not torch.is_tensor(labels)
+        or not torch.is_tensor(label_mask)
+        or not torch.is_tensor(padding_mask)
+        or labels.shape != label_mask.shape
+        or labels.shape != padding_mask.shape
+    ):
+        raise ValueError("labels, label_mask, and padding_mask must share a shape")
+    if label_mask.dtype != torch.bool or padding_mask.dtype != torch.bool:
+        raise TypeError("label_mask and padding_mask must have bool dtype")
+    known_real = label_mask & ~padding_mask
+    context_labels = torch.where(
+        known_real,
+        labels.to(torch.long),
+        torch.full_like(labels, -1, dtype=torch.long),
+    )
+    output = model(batch, context_labels)
     losses = compute_losses(
         output,
         batch["labels"],
@@ -489,9 +736,8 @@ def train_epoch(
     model.train()
     metrics = _MetricAccumulator(selected_config)
     started = time.perf_counter()
-    for batch_index, cpu_batch in enumerate(data_loader):
-        if cap is not None and batch_index >= cap:
-            break
+    batches = itertools.islice(data_loader, cap) if cap is not None else data_loader
+    for cpu_batch in batches:
         batch = _move_batch(cpu_batch, selected_device)
         optimizer.zero_grad(set_to_none=True)
         with _autocast(selected_device):
@@ -540,9 +786,8 @@ def evaluate_epoch(
     metrics = _MetricAccumulator(selected_config)
     started = time.perf_counter()
     with torch.inference_mode():
-        for batch_index, cpu_batch in enumerate(data_loader):
-            if cap is not None and batch_index >= cap:
-                break
+        batches = itertools.islice(data_loader, cap) if cap is not None else data_loader
+        for cpu_batch in batches:
             batch = _move_batch(cpu_batch, selected_device)
             with _autocast(selected_device):
                 losses = _losses_for_batch(model, batch, selected_config)
@@ -740,6 +985,25 @@ def _atomic_torch_save(payload: dict, requested_path) -> Path:
     return path
 
 
+def _standalone_schedule_plan(
+    training_config: TrainingConfig,
+    global_step: int,
+    smoke_batches: int | None,
+) -> dict:
+    plan = {
+        "schema_version": SCHEDULE_PLAN_SCHEMA_VERSION,
+        "loader_kind": "standalone",
+        "max_epochs": training_config.max_epochs,
+        "planned_epochs": 0,
+        "smoke_batches": smoke_batches,
+        "smoke_semantics": "one_capped_epoch_per_run",
+        "epochs": [],
+        "total_updates": global_step,
+    }
+    plan["plan_hash"] = _schedule_hash(plan)
+    return _validated_schedule_plan(plan)
+
+
 def save_checkpoint(
     path,
     model: LimbTransformer,
@@ -756,6 +1020,8 @@ def save_checkpoint(
     stale_epochs: int = 0,
     history: list[dict] | None = None,
     rng_states: dict | None = None,
+    schedule_plan: dict | None = None,
+    smoke_batches: int | None = None,
 ) -> dict:
     """Atomically save a portable inference and exact-resume checkpoint."""
 
@@ -765,6 +1031,8 @@ def save_checkpoint(
         raise ValueError("dataset_checksum must be a non-empty string")
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise TypeError("seed must be an integer")
+    if seed < 0:
+        raise ValueError("seed must be nonnegative")
     for name, value in (
         ("epoch", epoch),
         ("global_step", global_step),
@@ -783,6 +1051,14 @@ def save_checkpoint(
     selected_config = training_config if training_config is not None else TrainingConfig()
     if not isinstance(selected_config, TrainingConfig):
         raise TypeError("training_config must be a TrainingConfig")
+    cap = _validated_smoke_batches(smoke_batches)
+    selected_plan = (
+        _standalone_schedule_plan(selected_config, global_step, cap)
+        if schedule_plan is None
+        else _validated_schedule_plan(schedule_plan)
+    )
+    if selected_plan["smoke_batches"] != cap:
+        raise ValueError("schedule plan smoke_batches does not match checkpoint")
     selected_history = [] if history is None else history
     if not isinstance(selected_history, list) or any(
         not isinstance(row, dict) for row in selected_history
@@ -812,11 +1088,16 @@ def save_checkpoint(
             capture_rng_states() if rng_states is None else rng_states
         ),
         "training_config": selected_config.to_dict(),
+        "schedule_plan": _cpu_tree(selected_plan),
+        "schedule_plan_hash": selected_plan["plan_hash"],
+        "total_updates": selected_plan["total_updates"],
+        "smoke_batches": cap,
         "model_parameter_count": sum(
             parameter.numel() for parameter in model.parameters()
         ),
         "versions": _versions(),
     }
+    _validate_checkpoint_payload(payload, model.config.mode, dataset_checksum)
     _atomic_torch_save(payload, path)
     return {key: value for key, value in payload.items() if key != "model_state"}
 
@@ -879,12 +1160,18 @@ def _validate_checkpoint_payload(
         "history",
         "rng_states",
         "training_config",
+        "schedule_plan",
+        "schedule_plan_hash",
+        "total_updates",
+        "smoke_batches",
         "model_parameter_count",
         "versions",
     }
-    missing = sorted(required - payload.keys())
-    if missing:
-        raise ValueError(f"checkpoint is missing required field: {missing[0]}")
+    if set(payload) != required:
+        missing = sorted(required - payload.keys())
+        if missing:
+            raise ValueError(f"checkpoint is missing required field: {missing[0]}")
+        raise ValueError("checkpoint has unexpected top-level fields")
     if payload["schema_version"] != CHECKPOINT_SCHEMA_VERSION:
         raise ValueError(
             "checkpoint schema mismatch: "
@@ -896,7 +1183,13 @@ def _validate_checkpoint_payload(
         raise ValueError(
             f"checkpoint mode mismatch: expected {expected_mode!r}, got {payload['mode']!r}"
         )
-    if payload["dataset_checksum"] != expected_dataset_checksum:
+    if (
+        not isinstance(expected_dataset_checksum, str)
+        or not expected_dataset_checksum
+        or not isinstance(payload["dataset_checksum"], str)
+        or not payload["dataset_checksum"]
+        or payload["dataset_checksum"] != expected_dataset_checksum
+    ):
         raise ValueError("checkpoint dataset checksum does not match expected dataset")
     try:
         model_config = LimbTransformerConfig(**payload["model_config"])
@@ -908,6 +1201,16 @@ def _validate_checkpoint_payload(
         training_config = TrainingConfig.from_dict(payload["training_config"])
     except (TypeError, ValueError) as error:
         raise ValueError(f"checkpoint training config is invalid: {error}") from error
+    try:
+        schedule_plan = _validated_schedule_plan(payload["schedule_plan"])
+    except (TypeError, ValueError) as error:
+        raise ValueError(f"checkpoint schedule plan is invalid: {error}") from error
+    if payload["schedule_plan_hash"] != schedule_plan["plan_hash"]:
+        raise ValueError("checkpoint schedule plan hash field is inconsistent")
+    if payload["total_updates"] != schedule_plan["total_updates"]:
+        raise ValueError("checkpoint total_updates is inconsistent with schedule plan")
+    if payload["smoke_batches"] != schedule_plan["smoke_batches"]:
+        raise ValueError("checkpoint smoke_batches is inconsistent with schedule plan")
     try:
         stats = NormalizationStats.from_dict(payload["normalization_stats"])
         _normalization_dict(stats)
@@ -925,27 +1228,88 @@ def _validate_checkpoint_payload(
         value = payload[name]
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             raise ValueError(f"checkpoint {name} must be a nonnegative integer")
+    best_value = payload["best_teacher_nll"]
+    if isinstance(best_value, bool) or not isinstance(best_value, numbers.Real):
+        raise ValueError("checkpoint best_teacher_nll must be a real number")
     if sum(value.numel() for value in state.values()) != payload[
         "model_parameter_count"
     ]:
         raise ValueError(
             "checkpoint model state tensor sizes do not match model_parameter_count"
         )
-    if not isinstance(payload["history"], list):
-        raise ValueError("checkpoint history must be a list")
-    if not isinstance(payload["versions"], dict) or not all(
-        isinstance(payload["versions"].get(name), str)
-        for name in ("torch", "cuda", "numpy", "piu_annotate")
+    version_names = {"torch", "cuda", "numpy", "piu_annotate"}
+    if (
+        not isinstance(payload["versions"], dict)
+        or set(payload["versions"]) != version_names
+        or not all(isinstance(payload["versions"][name], str) for name in version_names)
     ):
         raise ValueError("checkpoint versions are missing or invalid")
+    _validate_rng_state_structure(payload["rng_states"])
+    _validate_history_and_progress(payload, schedule_plan, training_config)
+    scheduler_state = payload["scheduler_state"]
+    optimizer_state = payload["optimizer_state"]
+    if payload["epoch"] > 0 and (scheduler_state is None or optimizer_state is None):
+        raise ValueError("trained checkpoint requires optimizer and scheduler states")
+    if scheduler_state is not None:
+        if not isinstance(scheduler_state, dict):
+            raise ValueError("checkpoint scheduler state must be a dictionary")
+        if scheduler_state.get("last_epoch") != payload["global_step"]:
+            raise ValueError("checkpoint scheduler last_epoch does not match global_step")
+        last_lrs = scheduler_state.get("_last_lr")
+        if not isinstance(last_lrs, list) or any(
+            isinstance(value, bool)
+            or not isinstance(value, numbers.Real)
+            or not math.isfinite(float(value))
+            or value < 0
+            for value in last_lrs
+        ):
+            raise ValueError("checkpoint scheduler learning rates are invalid")
     return model_config, training_config, stats
+
+
+def _validate_optimizer_scheduler_compatibility(
+    model: LimbTransformer,
+    payload: dict,
+    training_config: TrainingConfig,
+) -> None:
+    try:
+        model.load_state_dict(payload["model_state"], strict=True)
+    except RuntimeError as error:
+        raise ValueError(f"checkpoint model state is incompatible: {error}") from error
+    if payload["optimizer_state"] is None:
+        return
+    optimizer = torch.optim.AdamW(
+        model.parameters(),
+        lr=training_config.learning_rate,
+        weight_decay=training_config.weight_decay,
+    )
+    scheduler = build_scheduler(
+        optimizer, payload["total_updates"], training_config.warmup_fraction
+    )
+    try:
+        optimizer.load_state_dict(payload["optimizer_state"])
+        scheduler.load_state_dict(payload["scheduler_state"])
+    except (KeyError, RuntimeError, ValueError) as error:
+        raise ValueError(f"checkpoint optimizer or scheduler state is incompatible: {error}") from error
+    if scheduler.last_epoch != payload["global_step"]:
+        raise ValueError("checkpoint scheduler state is incompatible with global_step")
+    for parameter, state in optimizer.state.items():
+        for name, value in state.items():
+            if not torch.is_tensor(value):
+                continue
+            if name != "step" and value.shape != parameter.shape:
+                raise ValueError(
+                    f"checkpoint optimizer state {name} has incompatible shape"
+                )
+            if not torch.isfinite(value).all():
+                raise ValueError(f"checkpoint optimizer state {name} is nonfinite")
 
 
 def load_checkpoint(path, expected_mode: str, expected_dataset_checksum: str):
     """Safely load a validated checkpoint onto CPU for inference."""
 
     payload = _safe_torch_load(path)
-    model_config, _, stats = _validate_checkpoint_payload(
+    model_config, training_config, stats = _validate_checkpoint_payload(
         payload, expected_mode, expected_dataset_checksum
     )
     model = LimbTransformer(model_config)
@@ -958,6 +1322,7 @@ def load_checkpoint(path, expected_mode: str, expected_dataset_checksum: str):
         raise ValueError(
             "checkpoint model parameter count does not match its model config"
         )
+    _validate_optimizer_scheduler_compatibility(model, payload, training_config)
     model.eval()
     metadata = {key: value for key, value in payload.items() if key != "model_state"}
     return model, stats, metadata
@@ -968,6 +1333,8 @@ def seed_everything(seed: int) -> None:
 
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise TypeError("seed must be an integer")
+    if seed < 0:
+        raise ValueError("seed must be nonnegative")
     random.seed(seed)
     np.random.seed(seed % (2**32))
     torch.manual_seed(seed)
@@ -1033,6 +1400,10 @@ def _output_lock(output_root: Path):
 
 
 def _atomic_write_bytes(path: Path, content: bytes) -> None:
+    if path.is_symlink():
+        raise ValueError(f"output file must not be a symbolic link: {path}")
+    if path.exists() and not path.is_file():
+        raise ValueError(f"output file must be a regular file: {path}")
     temporary = path.with_name(
         f".{path.name}.tmp-{os.getpid()}-{secrets.token_hex(8)}"
     )
@@ -1066,6 +1437,224 @@ def _atomic_write_bytes(path: Path, content: bytes) -> None:
         if not installed:
             _owned_unlink(temporary, identity)
         raise
+
+
+def _fsync_directory(path: Path) -> None:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    descriptor = os.open(path, flags)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _read_regular_bytes(path: Path) -> bytes:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except OSError as error:
+        raise ValueError(f"epoch artifact must be a regular non-symlink file: {path}") from error
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError(f"epoch artifact must be a regular file: {path}")
+        chunks = []
+        while True:
+            chunk = os.read(descriptor, 1024 * 1024)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(descriptor)
+
+
+def _sha256_bytes(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _remove_transaction_tree(transaction: Path) -> None:
+    """Remove only the invocation-owned transaction tree, refusing special files."""
+
+    if not transaction.exists():
+        return
+    if transaction.is_symlink() or not transaction.is_dir():
+        raise RuntimeError(f"epoch transaction path is unsafe: {transaction}")
+    children = sorted(
+        transaction.rglob("*"), key=lambda path: len(path.parts), reverse=True
+    )
+    for child in children:
+        child_stat = child.lstat()
+        if stat.S_ISREG(child_stat.st_mode):
+            child.unlink()
+        elif stat.S_ISDIR(child_stat.st_mode):
+            child.rmdir()
+        else:
+            raise RuntimeError(f"epoch transaction contains an unsafe entry: {child}")
+    transaction.rmdir()
+    _fsync_directory(transaction.parent)
+
+
+def _validated_transaction_journal(transaction: Path) -> dict:
+    try:
+        journal = json.loads(_read_regular_bytes(transaction / "journal.json"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as error:
+        raise RuntimeError("epoch transaction journal is malformed") from error
+    if not isinstance(journal, dict) or set(journal) != {
+        "schema_version",
+        "epoch",
+        "artifacts",
+    }:
+        raise RuntimeError("epoch transaction journal has an invalid schema")
+    if journal["schema_version"] != EPOCH_TRANSACTION_SCHEMA_VERSION:
+        raise RuntimeError("epoch transaction journal schema is unsupported")
+    if (
+        isinstance(journal["epoch"], bool)
+        or not isinstance(journal["epoch"], int)
+        or journal["epoch"] <= 0
+    ):
+        raise RuntimeError("epoch transaction journal epoch is invalid")
+    artifacts = journal["artifacts"]
+    if not isinstance(artifacts, dict) or set(artifacts) != set(_EPOCH_ARTIFACTS):
+        raise RuntimeError("epoch transaction journal artifact set is invalid")
+    for name in _EPOCH_ARTIFACTS:
+        record = artifacts[name]
+        if not isinstance(record, dict) or set(record) != {
+            "previous_sha256",
+            "next_sha256",
+        }:
+            raise RuntimeError("epoch transaction journal artifact record is invalid")
+        previous_hash = record["previous_sha256"]
+        next_hash = record["next_sha256"]
+        if previous_hash is not None and (
+            not isinstance(previous_hash, str) or len(previous_hash) != 64
+        ):
+            raise RuntimeError("epoch transaction previous artifact hash is invalid")
+        if not isinstance(next_hash, str) or len(next_hash) != 64:
+            raise RuntimeError("epoch transaction next artifact hash is invalid")
+        next_content = _read_regular_bytes(transaction / "next" / name)
+        if _sha256_bytes(next_content) != next_hash:
+            raise RuntimeError(f"epoch transaction next {name} hash does not match")
+        previous_path = transaction / "previous" / name
+        if previous_hash is None:
+            if previous_path.exists():
+                raise RuntimeError(f"epoch transaction unexpected previous {name}")
+        elif _sha256_bytes(_read_regular_bytes(previous_path)) != previous_hash:
+            raise RuntimeError(f"epoch transaction previous {name} hash does not match")
+    return journal
+
+
+def _install_transaction_artifact(
+    output: Path, transaction: Path, name: str
+) -> None:
+    _atomic_write_bytes(output / name, _read_regular_bytes(transaction / "next" / name))
+
+
+def _rollback_epoch_transaction(
+    output: Path, transaction: Path, journal: dict
+) -> None:
+    for name in _EPOCH_ARTIFACTS:
+        previous_hash = journal["artifacts"][name]["previous_sha256"]
+        target = output / name
+        if previous_hash is None:
+            try:
+                target_stat = target.lstat()
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(target_stat.st_mode):
+                raise RuntimeError(f"cannot roll back unsafe epoch artifact: {target}")
+            target.unlink()
+            _fsync_directory(output)
+        else:
+            previous = _read_regular_bytes(transaction / "previous" / name)
+            _atomic_write_bytes(target, previous)
+
+
+def _verify_visible_artifacts(output: Path, journal: dict, version: str) -> None:
+    hash_key = f"{version}_sha256"
+    for name in _EPOCH_ARTIFACTS:
+        expected = journal["artifacts"][name][hash_key]
+        target = output / name
+        if expected is None:
+            if target.exists():
+                raise RuntimeError(f"unexpected visible epoch artifact after recovery: {name}")
+        elif _sha256_bytes(_read_regular_bytes(target)) != expected:
+            raise RuntimeError(f"visible epoch artifact failed recovery verification: {name}")
+
+
+def _recover_epoch_transaction(output: Path) -> None:
+    """Recover the explicit epoch commit protocol before exposing checkpoints."""
+
+    transaction = output / _EPOCH_TRANSACTION_NAME
+    if not transaction.exists():
+        return
+    if transaction.is_symlink() or not transaction.is_dir():
+        raise RuntimeError("epoch transaction path is unsafe; refusing resume")
+    journal = _validated_transaction_journal(transaction)
+    marker = transaction / "commit.marker"
+    if marker.exists():
+        if _read_regular_bytes(marker) != b"committed\n":
+            raise RuntimeError("epoch transaction commit marker is invalid")
+        for name in _EPOCH_ARTIFACTS:
+            _install_transaction_artifact(output, transaction, name)
+        _verify_visible_artifacts(output, journal, "next")
+    else:
+        _rollback_epoch_transaction(output, transaction, journal)
+        _verify_visible_artifacts(output, journal, "previous")
+    _remove_transaction_tree(transaction)
+
+
+def _commit_prepared_epoch_transaction(
+    output: Path, transaction: Path, epoch: int
+) -> None:
+    artifacts = {}
+    for name in _EPOCH_ARTIFACTS:
+        visible = output / name
+        try:
+            previous_content = _read_regular_bytes(visible)
+        except ValueError:
+            if visible.exists() or visible.is_symlink():
+                raise
+            previous_content = None
+        if previous_content is not None:
+            _atomic_write_bytes(transaction / "previous" / name, previous_content)
+        next_content = _read_regular_bytes(transaction / "next" / name)
+        artifacts[name] = {
+            "previous_sha256": (
+                None if previous_content is None else _sha256_bytes(previous_content)
+            ),
+            "next_sha256": _sha256_bytes(next_content),
+        }
+    journal = {
+        "schema_version": EPOCH_TRANSACTION_SCHEMA_VERSION,
+        "epoch": epoch,
+        "artifacts": artifacts,
+    }
+    _atomic_write_bytes(
+        transaction / "journal.json",
+        (json.dumps(journal, sort_keys=True, separators=(",", ":")) + "\n").encode(),
+    )
+    try:
+        for name in _EPOCH_ARTIFACTS:
+            _install_transaction_artifact(output, transaction, name)
+        _atomic_write_bytes(transaction / "commit.marker", b"committed\n")
+        _verify_visible_artifacts(output, journal, "next")
+    except BaseException:
+        # Before the commit marker, the defined state is the previous epoch.  If
+        # rollback itself cannot finish, the retained journal makes resume refuse
+        # or recover rather than exposing an ambiguous last checkpoint.
+        if not (transaction / "commit.marker").exists():
+            _rollback_epoch_transaction(output, transaction, journal)
+            _verify_visible_artifacts(output, journal, "previous")
+            _remove_transaction_tree(transaction)
+        raise
+    _remove_transaction_tree(transaction)
 
 
 _HISTORY_COLUMNS = (
@@ -1102,6 +1691,177 @@ _HISTORY_COLUMNS = (
     "validation_batches",
 )
 
+_HISTORY_INTEGER_COLUMNS = {
+    "epoch",
+    "global_step",
+    "train_teacher_count",
+    "train_direct_count",
+    "train_transition_count",
+    "train_examples",
+    "train_tokens",
+    "train_batches",
+    "train_updates",
+    "train_skipped_batches",
+    "validation_teacher_count",
+    "validation_direct_count",
+    "validation_transition_count",
+    "validation_examples",
+    "validation_tokens",
+    "validation_batches",
+}
+_HISTORY_ACCURACY_COLUMNS = {
+    name for name in _HISTORY_COLUMNS if name.endswith("_accuracy")
+}
+
+
+def _validate_history_and_progress(
+    payload: dict, schedule_plan: dict, training_config: TrainingConfig
+) -> None:
+    history = payload["history"]
+    if not isinstance(history, list):
+        raise ValueError("checkpoint history must be a list")
+    best = math.inf
+    stale = 0
+    previous_step = 0
+    for expected_epoch, row in enumerate(history, start=1):
+        if not isinstance(row, dict) or set(row) != set(_HISTORY_COLUMNS):
+            raise ValueError("checkpoint history row schema is invalid")
+        for name in _HISTORY_COLUMNS:
+            value = row[name]
+            if name in _HISTORY_INTEGER_COLUMNS:
+                if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                    raise ValueError(f"checkpoint history {name} must be nonnegative integer")
+            elif (
+                isinstance(value, bool)
+                or not isinstance(value, numbers.Real)
+                or not math.isfinite(float(value))
+            ):
+                raise ValueError(f"checkpoint history {name} must be finite real")
+        if row["epoch"] != expected_epoch:
+            raise ValueError("checkpoint history epochs must be contiguous from one")
+        if row["global_step"] != previous_step + row["train_updates"]:
+            raise ValueError(
+                "checkpoint history global_step must equal cumulative train updates"
+            )
+        previous_step = row["global_step"]
+        if row["learning_rate"] < 0:
+            raise ValueError("checkpoint history learning_rate must be nonnegative")
+        for name in _HISTORY_ACCURACY_COLUMNS:
+            if not 0 <= row[name] <= 1:
+                raise ValueError(f"checkpoint history {name} must be in [0, 1]")
+        for name in _HISTORY_COLUMNS:
+            if name.endswith("_nll") and row[name] < 0:
+                raise ValueError(f"checkpoint history {name} must be nonnegative")
+        if row["train_updates"] + row["train_skipped_batches"] != row["train_batches"]:
+            raise ValueError("checkpoint history train work counts are inconsistent")
+        for prefix in ("train", "validation"):
+            if row[f"{prefix}_teacher_count"] != row[f"{prefix}_direct_count"]:
+                raise ValueError(
+                    f"checkpoint history {prefix} teacher/direct counts disagree"
+                )
+            if row[f"{prefix}_teacher_count"] == 0:
+                for suffix in (
+                    "teacher_nll",
+                    "direct_nll",
+                    "teacher_accuracy",
+                    "direct_accuracy",
+                ):
+                    if row[f"{prefix}_{suffix}"] != 0:
+                        raise ValueError(
+                            f"checkpoint history zero-count {prefix} metric is nonzero"
+                        )
+            if row[f"{prefix}_transition_count"] == 0:
+                for suffix in ("transition_nll", "transition_accuracy"):
+                    if row[f"{prefix}_{suffix}"] != 0:
+                        raise ValueError(
+                            f"checkpoint history zero-count {prefix} transition metric is nonzero"
+                        )
+            expected_total = (
+                training_config.teacher_loss_weight * row[f"{prefix}_teacher_nll"]
+                + training_config.direct_loss_weight * row[f"{prefix}_direct_nll"]
+                + training_config.transition_loss_weight
+                * row[f"{prefix}_transition_nll"]
+            )
+            if not math.isclose(
+                row[f"{prefix}_total_nll"],
+                expected_total,
+                rel_tol=1e-12,
+                abs_tol=1e-12,
+            ):
+                raise ValueError(
+                    f"checkpoint history {prefix} total NLL is inconsistent"
+                )
+        validation_nll = float(row["validation_teacher_nll"])
+        if validation_nll < best:
+            best = validation_nll
+            stale = 0
+        else:
+            stale += 1
+        if schedule_plan["loader_kind"] != "standalone":
+            if expected_epoch > len(schedule_plan["epochs"]):
+                raise ValueError("checkpoint history exceeds schedule plan epochs")
+            expected_updates = schedule_plan["epochs"][expected_epoch - 1][
+                "update_count"
+            ]
+            if row["train_updates"] != expected_updates:
+                raise ValueError("checkpoint history updates disagree with schedule plan")
+    if payload["epoch"] != len(history):
+        raise ValueError("checkpoint epoch does not match history length")
+    if history:
+        if payload["global_step"] != history[-1]["global_step"]:
+            raise ValueError("checkpoint global_step does not match history")
+        if not math.isfinite(float(payload["best_teacher_nll"])):
+            raise ValueError("checkpoint best_teacher_nll must be finite after training")
+        if float(payload["best_teacher_nll"]) != best:
+            raise ValueError("checkpoint best_teacher_nll does not match history")
+        if payload["stale_epochs"] != stale:
+            raise ValueError("checkpoint stale_epochs does not match history")
+    elif not (
+        payload["epoch"] == 0
+        and payload["global_step"] == 0
+        and payload["stale_epochs"] == 0
+        and math.isinf(float(payload["best_teacher_nll"]))
+    ):
+        raise ValueError("untrained checkpoint progress fields are inconsistent")
+    if payload["global_step"] > payload["total_updates"]:
+        raise ValueError("checkpoint global_step exceeds total_updates")
+
+
+def _validate_rng_state_structure(states) -> None:
+    if not isinstance(states, dict) or set(states) != {"python", "numpy", "torch", "cuda"}:
+        raise ValueError("checkpoint RNG states have an invalid schema")
+    numpy_state = states["numpy"]
+    if not isinstance(numpy_state, dict) or set(numpy_state) != {
+        "bit_generator",
+        "keys",
+        "position",
+        "has_gauss",
+        "cached_gaussian",
+    }:
+        raise ValueError("checkpoint NumPy RNG state has an invalid schema")
+    if not torch.is_tensor(states["torch"]) or states["torch"].dtype != torch.uint8:
+        raise ValueError("checkpoint Torch RNG state is invalid")
+    if not isinstance(states["cuda"], list) or any(
+        not torch.is_tensor(state) or state.dtype != torch.uint8
+        for state in states["cuda"]
+    ):
+        raise ValueError("checkpoint CUDA RNG states are invalid")
+    try:
+        random.Random().setstate(states["python"])
+        probe_numpy = np.random.RandomState()
+        probe_numpy.set_state(
+            (
+                numpy_state["bit_generator"],
+                np.asarray(numpy_state["keys"], dtype=np.uint32),
+                int(numpy_state["position"]),
+                int(numpy_state["has_gauss"]),
+                float(numpy_state["cached_gaussian"]),
+            )
+        )
+        torch.Generator(device="cpu").set_state(states["torch"].cpu())
+    except (TypeError, RuntimeError, ValueError) as error:
+        raise ValueError("checkpoint RNG states are malformed") from error
+
 
 def _history_row(
     epoch: int,
@@ -1137,7 +1897,7 @@ def _history_row(
     return row
 
 
-def _write_history(path: Path, history: list[dict]) -> None:
+def _history_bytes(history: list[dict]) -> bytes:
     import io
 
     buffer = io.StringIO(newline="")
@@ -1146,7 +1906,94 @@ def _write_history(path: Path, history: list[dict]) -> None:
     )
     writer.writeheader()
     writer.writerows(history)
-    _atomic_write_bytes(path, buffer.getvalue().encode("utf-8"))
+    return buffer.getvalue().encode("utf-8")
+
+
+def _write_history(path: Path, history: list[dict]) -> None:
+    _atomic_write_bytes(path, _history_bytes(history))
+
+
+def _validate_committed_artifact_set(
+    output: Path,
+    last: dict,
+    model: LimbTransformer,
+    expected_mode: str,
+    expected_dataset_checksum: str,
+) -> None:
+    if _read_regular_bytes(output / "history.csv") != _history_bytes(last["history"]):
+        raise ValueError("history.csv does not match the last checkpoint history")
+    if not last["history"]:
+        raise ValueError("resume checkpoint has no committed training epoch")
+    best_epoch = min(
+        last["history"],
+        key=lambda row: (row["validation_teacher_nll"], row["epoch"]),
+    )["epoch"]
+    best = _safe_torch_load(output / "best.pt")
+    _, best_config, best_stats = _validate_checkpoint_payload(
+        best, expected_mode, expected_dataset_checksum
+    )
+    if (
+        best["epoch"] != best_epoch
+        or best["best_teacher_nll"] != last["best_teacher_nll"]
+        or best["history"] != last["history"][:best_epoch]
+        or best["schedule_plan_hash"] != last["schedule_plan_hash"]
+        or best_config.to_dict() != last["training_config"]
+        or best_stats.to_dict() != last["normalization_stats"]
+    ):
+        raise ValueError("best.pt is inconsistent with the committed last checkpoint")
+    _validate_optimizer_scheduler_compatibility(model, best, best_config)
+
+
+def _commit_epoch_artifacts(
+    output: Path,
+    *,
+    epoch: int,
+    improved: bool,
+    model: LimbTransformer,
+    normalization_stats: NormalizationStats,
+    dataset_checksum: str,
+    seed: int,
+    history: list[dict],
+    checkpoint_arguments: dict,
+) -> None:
+    """Stage and commit history/best/last as one recoverable epoch version."""
+
+    transaction = output / _EPOCH_TRANSACTION_NAME
+    try:
+        transaction.mkdir(mode=0o700)
+        (transaction / "previous").mkdir(mode=0o700)
+        next_directory = transaction / "next"
+        next_directory.mkdir(mode=0o700)
+        _fsync_directory(output)
+        _write_history(next_directory / "history.csv", history)
+        if improved:
+            save_checkpoint(
+                next_directory / "best.pt",
+                model,
+                normalization_stats,
+                dataset_checksum,
+                seed,
+                **checkpoint_arguments,
+            )
+        else:
+            _atomic_write_bytes(
+                next_directory / "best.pt", _read_regular_bytes(output / "best.pt")
+            )
+        save_checkpoint(
+            next_directory / "last.pt",
+            model,
+            normalization_stats,
+            dataset_checksum,
+            seed,
+            **checkpoint_arguments,
+        )
+        _commit_prepared_epoch_transaction(output, transaction, epoch)
+    except BaseException:
+        # A journal means installation began and the transaction helper either
+        # recovered the old version or deliberately retained recovery evidence.
+        if transaction.exists() and not (transaction / "journal.json").exists():
+            _remove_transaction_tree(transaction)
+        raise
 
 
 def _set_sampler_epoch(data_loader, epoch: int) -> None:
@@ -1158,16 +2005,6 @@ def _set_sampler_epoch(data_loader, epoch: int) -> None:
         if callable(setter):
             setter(epoch)
             return
-
-
-def _loader_batch_count(data_loader, smoke_batches: int | None) -> int:
-    try:
-        count = len(data_loader)
-    except TypeError as error:
-        raise TypeError("training data loader must define its batch count") from error
-    if count <= 0:
-        raise ValueError("training data loader must contain at least one batch")
-    return min(count, smoke_batches) if smoke_batches is not None else count
 
 
 def _optimizer_to(optimizer: torch.optim.Optimizer, device: torch.device) -> None:
@@ -1187,10 +2024,17 @@ def restore_training_checkpoint(
     expected_dataset_checksum: str,
     training_config: TrainingConfig,
     seed: int,
+    schedule_plan: dict | None = None,
+    smoke_batches: int | None = None,
     device="cpu",
 ) -> dict:
     """Validate and restore model, optimizer, scheduler, and RNG state."""
 
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError("seed must be an integer")
+    if seed < 0:
+        raise ValueError("seed must be nonnegative")
+    cap = _validated_smoke_batches(smoke_batches)
     payload = _safe_torch_load(path)
     model_config, stored_config, _ = _validate_checkpoint_payload(
         payload, expected_mode, expected_dataset_checksum
@@ -1201,8 +2045,15 @@ def restore_training_checkpoint(
         raise ValueError("resume checkpoint training config does not match requested config")
     if payload["seed"] != seed:
         raise ValueError("resume checkpoint seed does not match requested seed")
+    if schedule_plan is not None:
+        expected_plan = _validated_schedule_plan(schedule_plan)
+        if payload["schedule_plan_hash"] != expected_plan["plan_hash"]:
+            raise ValueError("resume checkpoint schedule plan does not match requested run")
+    if payload["smoke_batches"] != cap:
+        raise ValueError("resume checkpoint smoke_batches does not match requested run")
     if payload["optimizer_state"] is None or payload["scheduler_state"] is None:
         raise ValueError("resume checkpoint lacks optimizer or scheduler state")
+    _validate_optimizer_scheduler_compatibility(model, payload, stored_config)
     try:
         model.load_state_dict(payload["model_state"], strict=True)
         optimizer.load_state_dict(payload["optimizer_state"])
@@ -1245,6 +2096,10 @@ def train_model(
         raise TypeError("config must be a TrainingConfig")
     if not isinstance(resume, bool):
         raise TypeError("resume must be a boolean")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError("seed must be an integer")
+    if seed < 0:
+        raise ValueError("seed must be nonnegative")
     cap = _validated_smoke_batches(smoke_batches)
     _normalization_dict(normalization_stats)
     if not isinstance(dataset_checksum, str) or not dataset_checksum:
@@ -1252,8 +2107,6 @@ def train_model(
     selected_device = _device(device)
     output = _validated_output_root(output_root)
     output.parent.mkdir(parents=True, exist_ok=True)
-    total_batches_per_epoch = _loader_batch_count(train_loader, cap)
-    total_updates = selected_config.max_epochs * total_batches_per_epoch
 
     with _output_lock(output):
         if output.is_symlink():
@@ -1263,6 +2116,7 @@ def train_model(
                 raise FileNotFoundError(f"resume output root is not a directory: {output}")
             if any(path.is_symlink() for path in output.rglob("*")):
                 raise ValueError(f"resume output must not contain symbolic links: {output}")
+            _recover_epoch_transaction(output)
             if not (output / "last.pt").is_file():
                 raise FileNotFoundError(
                     f"resume requires the exact last checkpoint: {output / 'last.pt'}"
@@ -1271,6 +2125,80 @@ def train_model(
             if output.exists():
                 raise FileExistsError(f"training output already exists: {output}")
             output.mkdir()
+
+        if resume:
+            probe = _safe_torch_load(output / "last.pt")
+            probe_model_config, probe_training_config, probe_stats = (
+                _validate_checkpoint_payload(
+                    probe, model.config.mode, dataset_checksum
+                )
+            )
+            if probe_model_config != model.config:
+                raise ValueError(
+                    "resume checkpoint model config does not match requested model"
+                )
+            if probe_training_config != selected_config:
+                raise ValueError(
+                    "resume checkpoint training config does not match requested config"
+                )
+            if probe["seed"] != seed:
+                raise ValueError("resume checkpoint seed does not match requested seed")
+            if probe_stats != normalization_stats:
+                raise ValueError(
+                    "resume checkpoint normalization statistics do not match requested stats"
+                )
+            if probe["smoke_batches"] != cap:
+                raise ValueError(
+                    "resume checkpoint smoke_batches does not match requested run"
+                )
+            _validate_committed_artifact_set(
+                output,
+                probe,
+                model,
+                model.config.mode,
+                dataset_checksum,
+            )
+            _validate_optimizer_scheduler_compatibility(
+                model, probe, probe_training_config
+            )
+            terminal = (
+                probe["stale_epochs"] >= selected_config.patience
+                or probe["epoch"] >= selected_config.max_epochs
+                or (cap is not None and probe["epoch"] >= 1)
+            )
+            if terminal:
+                terminal_history = list(probe["history"])
+                best_epoch = min(
+                    terminal_history,
+                    key=lambda row: (
+                        row["validation_teacher_nll"],
+                        row["epoch"],
+                    ),
+                )["epoch"] if terminal_history else None
+                return {
+                    "output_root": str(
+                        output.relative_to(_repository_root().resolve(strict=True))
+                    ),
+                    "mode": model.config.mode,
+                    "seed": seed,
+                    "dataset_checksum": dataset_checksum,
+                    "epochs_completed": probe["epoch"],
+                    "global_step": probe["global_step"],
+                    "best_epoch": best_epoch,
+                    "best_teacher_nll": probe["best_teacher_nll"],
+                    "stale_epochs": probe["stale_epochs"],
+                    "schedule_plan_hash": probe["schedule_plan_hash"],
+                    "total_updates": probe["total_updates"],
+                    "smoke_batches": cap,
+                    "history": terminal_history,
+                }
+
+        schedule_plan = build_schedule_plan(
+            train_loader,
+            max_epochs=selected_config.max_epochs,
+            smoke_batches=cap,
+        )
+        total_updates = schedule_plan["total_updates"]
 
         seed_everything(seed)
         model.to(selected_device)
@@ -1297,6 +2225,8 @@ def train_model(
                 expected_dataset_checksum=dataset_checksum,
                 training_config=selected_config,
                 seed=seed,
+                schedule_plan=schedule_plan,
+                smoke_batches=cap,
                 device=selected_device,
             )
             stored_stats = NormalizationStats.from_dict(payload["normalization_stats"])
@@ -1310,9 +2240,7 @@ def train_model(
             stale_epochs = payload["stale_epochs"]
             history = list(payload["history"])
 
-        run_stop = selected_config.max_epochs
-        if cap is not None:
-            run_stop = min(run_stop, start_epoch + 1)
+        run_stop = schedule_plan["planned_epochs"]
         for epoch_index in range(start_epoch, run_stop):
             _set_sampler_epoch(train_loader, epoch_index)
             train_metrics = train_epoch(
@@ -1325,6 +2253,11 @@ def train_model(
                 smoke_batches=cap,
             )
             global_step += train_metrics.updates
+            expected_updates = schedule_plan["epochs"][epoch_index]["update_count"]
+            if train_metrics.updates != expected_updates:
+                raise RuntimeError(
+                    "actual optimizer updates do not match the persisted schedule plan"
+                )
             if scheduler.last_epoch != global_step:
                 raise RuntimeError(
                     "scheduler step count diverged from successful optimizer updates"
@@ -1353,7 +2286,6 @@ def train_model(
                 stale_epochs = 0
             else:
                 stale_epochs += 1
-            _write_history(output / "history.csv", history)
             checkpoint_arguments = {
                 "optimizer": optimizer,
                 "scheduler": scheduler,
@@ -1363,23 +2295,19 @@ def train_model(
                 "best_teacher_nll": best_teacher_nll,
                 "stale_epochs": stale_epochs,
                 "history": history,
+                "schedule_plan": schedule_plan,
+                "smoke_batches": cap,
             }
-            if improved:
-                save_checkpoint(
-                    output / "best.pt",
-                    model,
-                    normalization_stats,
-                    dataset_checksum,
-                    seed,
-                    **checkpoint_arguments,
-                )
-            save_checkpoint(
-                output / "last.pt",
-                model,
-                normalization_stats,
-                dataset_checksum,
-                seed,
-                **checkpoint_arguments,
+            _commit_epoch_artifacts(
+                output,
+                epoch=epoch,
+                improved=improved,
+                model=model,
+                normalization_stats=normalization_stats,
+                dataset_checksum=dataset_checksum,
+                seed=seed,
+                history=history,
+                checkpoint_arguments=checkpoint_arguments,
             )
             if stale_epochs >= selected_config.patience:
                 break
@@ -1398,5 +2326,8 @@ def train_model(
         "best_epoch": best_epoch,
         "best_teacher_nll": best_teacher_nll,
         "stale_epochs": stale_epochs,
+        "schedule_plan_hash": schedule_plan["plan_hash"],
+        "total_updates": total_updates,
+        "smoke_batches": cap,
         "history": history,
     }

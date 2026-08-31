@@ -505,8 +505,48 @@ def dataset_checksum(dataset_root) -> str:
     return hashlib.sha256(stored).hexdigest()
 
 
-def load_manifest(dataset_root) -> pd.DataFrame:
-    """Load a canonical manifest and enforce its immutable split invariants."""
+def precomputed_dataset_checksum(dataset_root) -> str:
+    """Return the canonical identity without opening authoritative payloads.
+
+    Training uses the already-built ``checksums.sha256`` bytes as the immutable
+    dataset identity.  This validates only the manifest syntax and never stats,
+    opens, or rehashes any chart named by it.  The full ``dataset_checksum``
+    verifier remains available to dataset build/audit workflows.
+    """
+
+    root = Path(dataset_root)
+    checksum_path = root / "checksums.sha256"
+    if not checksum_path.is_file():
+        raise FileNotFoundError(f"dataset checksum manifest is missing: {checksum_path}")
+    stored = checksum_path.read_bytes()
+    try:
+        text = stored.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"dataset checksum manifest is not UTF-8: {checksum_path}") from error
+    if not text.endswith("\n"):
+        raise ValueError(f"dataset checksum manifest must end with a newline: {checksum_path}")
+    lines = text.splitlines()
+    if not lines:
+        raise ValueError(f"dataset checksum manifest is empty: {checksum_path}")
+    paths = []
+    for line_number, line in enumerate(lines, start=1):
+        match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
+        if match is None:
+            raise ValueError(
+                f"invalid dataset checksum line {line_number}: {checksum_path}"
+            )
+        relative = Path(match.group(2))
+        if relative.is_absolute() or ".." in relative.parts:
+            raise ValueError(
+                f"unsafe dataset checksum path on line {line_number}: {match.group(2)}"
+            )
+        paths.append(relative.as_posix())
+    if paths != sorted(paths) or len(paths) != len(set(paths)):
+        raise ValueError("dataset checksum manifest paths must be unique and sorted")
+    return hashlib.sha256(stored).hexdigest()
+
+
+def _parse_manifest(dataset_root) -> tuple[Path, pd.DataFrame]:
     root = Path(dataset_root)
     path = root / "manifest.csv"
     if not path.is_file():
@@ -526,13 +566,49 @@ def load_manifest(dataset_root) -> pd.DataFrame:
     invalid_splits = sorted(set(manifest["split"]) - {"train", "val", "test"})
     if invalid_splits:
         raise ValueError(f"manifest contains invalid splits: {invalid_splits}")
-    for canonical_path in manifest["canonical_path"]:
+    invalid_modes = sorted(set(manifest["mode"]) - set(PANEL_VOCAB_SIZES))
+    if invalid_modes:
+        raise ValueError(f"manifest contains invalid modes: {invalid_modes}")
+    return root, manifest
+
+
+def _validate_manifest_paths(root: Path, rows: pd.DataFrame) -> None:
+    resolved_root = root.resolve(strict=True)
+    for canonical_path in rows["canonical_path"]:
         relative = Path(canonical_path)
         if relative.is_absolute() or ".." in relative.parts:
             raise ValueError(f"manifest contains unsafe canonical path: {canonical_path}")
-        if not (root / relative).is_file():
-            raise FileNotFoundError(f"canonical chart is missing: {root / relative}")
+        path = root / relative
+        if not path.is_file():
+            raise FileNotFoundError(f"canonical chart is missing: {path}")
+        resolved = path.resolve(strict=True)
+        if not _path_is_below(resolved, resolved_root):
+            raise ValueError(
+                f"canonical chart resolves outside dataset root: {canonical_path}"
+            )
+
+
+def load_manifest(dataset_root) -> pd.DataFrame:
+    """Load a canonical manifest and validate every canonical chart path."""
+
+    root, manifest = _parse_manifest(dataset_root)
+    _validate_manifest_paths(root, manifest)
     return manifest
+
+
+def load_manifest_split(dataset_root, split: str, mode: str) -> pd.DataFrame:
+    """Load metadata globally but touch canonical paths only for one selection."""
+
+    if split not in {"train", "val", "test"}:
+        raise ValueError("split must be one of: train, val, test")
+    if mode not in PANEL_VOCAB_SIZES:
+        raise ValueError("mode must be singles or doubles")
+    root, manifest = _parse_manifest(dataset_root)
+    selected = manifest.loc[
+        (manifest["split"] == split) & (manifest["mode"] == mode)
+    ].copy()
+    _validate_manifest_paths(root, selected)
+    return selected
 
 
 def _git_revision() -> str:
@@ -1132,10 +1208,11 @@ class ManifestSequenceDataset(torch.utils.data.Dataset):
             raise ValueError("mode must be singles, doubles, or None")
         self.dataset_root = Path(dataset_root)
         self._resolved_root = self.dataset_root.resolve(strict=True)
-        manifest = load_manifest(self.dataset_root)
-        selected = manifest.loc[manifest["split"] == split]
-        if mode is not None:
-            selected = selected.loc[selected["mode"] == mode]
+        if mode is None:
+            manifest = load_manifest(self.dataset_root)
+            selected = manifest.loc[manifest["split"] == split]
+        else:
+            selected = load_manifest_split(self.dataset_root, split, mode)
         if selected.empty:
             suffix = f" and mode {mode}" if mode else ""
             raise ValueError(f"no canonical charts for split {split}{suffix}")
@@ -1265,6 +1342,8 @@ __all__ = [
     "chart_to_sequence",
     "collate_sequences",
     "dataset_checksum",
+    "precomputed_dataset_checksum",
     "fit_normalization",
     "load_manifest",
+    "load_manifest_split",
 ]

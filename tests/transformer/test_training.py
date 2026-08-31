@@ -7,7 +7,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from piu_annotate.transformer.dataset import NormalizationStats
+from piu_annotate.transformer.dataset import LengthBucketBatchSampler, NormalizationStats
 from piu_annotate.transformer.model import (
     LimbTransformer,
     LimbTransformerConfig,
@@ -18,6 +18,7 @@ import piu_annotate.transformer as transformer
 from piu_annotate.transformer.training import (
     EpochMetrics,
     TrainingConfig,
+    build_schedule_plan,
     build_scheduler,
     compute_losses,
     evaluate_epoch,
@@ -155,8 +156,9 @@ def test_zero_known_targets_return_differentiable_zero_and_no_nan():
     assert losses.direct.item() == 0.0
     assert losses.transition.item() == 0.0
     assert losses.teacher_count == losses.transition_count == 0
+    assert losses.total.requires_grad
     assert all(
-        logits.grad is not None and torch.equal(logits.grad, torch.zeros_like(logits))
+        logits.grad is None
         for logits in (
             output.teacher_logits,
             output.direct_logits,
@@ -188,13 +190,122 @@ def test_nonfinite_logits_at_unknown_and_padded_positions_are_fully_ignored():
     for logits in (
         output.teacher_logits,
         output.direct_logits,
-        output.transition_logits,
     ):
         assert torch.isfinite(logits.grad).all()
+    assert output.transition_logits.grad is None
     assert torch.equal(
         output.teacher_logits.grad[0, 1:],
         torch.zeros_like(output.teacher_logits.grad[0, 1:]),
     )
+
+
+@pytest.mark.parametrize(
+    "head",
+    ["teacher", "direct", "transition"],
+)
+def test_absent_objective_zero_never_reads_any_excluded_nonfinite_head(head):
+    values = {
+        "teacher": [[[0.0, 0.0], [0.0, 0.0]]],
+        "direct": [[[0.0, 0.0], [0.0, 0.0]]],
+        "transition": [[[0.0, 0.0]]],
+    }
+    if head == "teacher":
+        values[head] = [
+            [[float("nan"), float("inf")], [float("-inf"), float("nan")]]
+        ]
+    elif head == "direct":
+        values[head] = [
+            [[float("-inf"), float("nan")], [float("nan"), float("inf")]]
+        ]
+    else:
+        values[head] = [[[float("nan"), float("-inf")]]]
+    output = _output(values["teacher"], values["direct"], values["transition"])
+    labels = torch.tensor([[-1, -1]])
+    known = torch.tensor([[False, False]])
+
+    losses = compute_losses(output, labels, known)
+
+    assert losses.teacher.item() == 0
+    assert losses.direct.item() == 0
+    assert losses.transition.item() == 0
+    assert losses.total.item() == 0
+    assert torch.isfinite(losses.total)
+
+
+class _ContextRecordingModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.scale = torch.nn.Parameter(torch.tensor(1.0))
+        self.contexts = []
+
+    def forward(self, batch, label_context):
+        self.contexts.append(label_context.detach().clone())
+        length = label_context.shape[1]
+        context_score = label_context[:, 1:2].float() * self.scale
+        teacher = torch.stack(
+            (context_score.expand(-1, length), -context_score.expand(-1, length)),
+            dim=-1,
+        )
+        direct = torch.zeros((*label_context.shape, 2), device=label_context.device)
+        transition = torch.zeros(
+            (label_context.shape[0], max(length - 1, 0), 2),
+            device=label_context.device,
+        )
+        return LimbTransformerOutput(teacher, direct, transition)
+
+
+def test_false_masked_raw_known_label_is_forced_unknown_before_teacher_context():
+    first = _metric_batch(
+        [0, 0], [[0.0, 0.0], [0.0, 0.0]], known=[True, False]
+    )
+    second = _metric_batch(
+        [0, 1], [[0.0, 0.0], [0.0, 0.0]], known=[True, False]
+    )
+    model = _ContextRecordingModel()
+
+    first_metrics = evaluate_epoch(model, [first], "cpu")
+    second_metrics = evaluate_epoch(model, [second], "cpu")
+
+    assert first_metrics.teacher_nll == second_metrics.teacher_nll
+    assert torch.equal(model.contexts[0], torch.tensor([[0, -1]]))
+    assert torch.equal(model.contexts[1], torch.tensor([[0, -1]]))
+
+
+class _RaiseOnOverfetch:
+    def __init__(self, batches, allowed):
+        self.batches = batches
+        self.allowed = allowed
+
+    def __iter__(self):
+        for index, batch in enumerate(self.batches):
+            if index >= self.allowed:
+                raise AssertionError("loader fetched smoke batch N+1")
+            yield batch
+
+
+def test_smoke_cap_never_fetches_or_collates_batch_n_plus_one():
+    batches = [
+        _metric_batch([0], [[1.0, 0.0]]),
+        _metric_batch([1], [[0.0, 1.0]]),
+        _metric_batch([0], [[1.0, 0.0]]),
+    ]
+    model = _BatchLogitModel()
+    optimizer = torch.optim.AdamW(model.parameters(), lr=0.1)
+    scheduler = build_scheduler(optimizer, total_updates=2, warmup_fraction=0)
+
+    trained = train_epoch(
+        model,
+        _RaiseOnOverfetch(batches, 2),
+        optimizer,
+        scheduler,
+        "cpu",
+        smoke_batches=2,
+    )
+    evaluated = evaluate_epoch(
+        model, _RaiseOnOverfetch(batches, 2), "cpu", smoke_batches=2
+    )
+
+    assert trained.batches == evaluated.batches == 2
 
 
 def test_scheduler_steps_after_optimizer_updates_and_reaches_zero_after_plan():
@@ -220,6 +331,41 @@ def test_scheduler_steps_after_optimizer_updates_and_reaches_zero_after_plan():
     assert used_lrs == pytest.approx(expected)
     assert optimizer.param_groups[0]["lr"] == pytest.approx(0.0)
     assert scheduler.last_epoch == 6
+
+
+class _PlanningItem:
+    def __init__(self, length, known=True):
+        self.length = length
+        self.label_mask = torch.full((length,), known, dtype=torch.bool).numpy()
+
+    def __len__(self):
+        return self.length
+
+
+def test_schedule_plan_materializes_variable_epoch_packing_and_exact_updates():
+    lengths = [9, 8, 7, 4, 3, 2, 1]
+    items = [
+        _PlanningItem(length, known=index != 0)
+        for index, length in enumerate(lengths)
+    ]
+    sampler = LengthBucketBatchSampler(
+        lengths, 16, bucket_size=len(lengths), seed=31
+    )
+    sampler.set_epoch(77)
+    loader = torch.utils.data.DataLoader(
+        items, batch_sampler=sampler, collate_fn=lambda batch: batch
+    )
+
+    plan = build_schedule_plan(loader, max_epochs=2, smoke_batches=None)
+
+    assert [epoch["batch_count"] for epoch in plan["epochs"]] == [4, 5]
+    assert [epoch["update_count"] for epoch in plan["epochs"]] == [3, 4]
+    assert plan["total_updates"] == 7
+    assert plan["smoke_batches"] is None
+    assert sampler.epoch == 77
+    assert plan["plan_hash"] == build_schedule_plan(
+        loader, max_epochs=2, smoke_batches=None
+    )["plan_hash"]
 
 
 class _BatchLogitModel(torch.nn.Module):
@@ -354,6 +500,12 @@ def test_checkpoint_round_trip_preserves_config_stats_state_and_versions(tmp_pat
     model = _tiny_model()
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
     scheduler = build_scheduler(optimizer, total_updates=3, warmup_fraction=0)
+    optimizer.step()
+    scheduler.step()
+    history = [
+        training._history_row(1, 1, 2e-4, _zero_metrics(0.5), _zero_metrics(0.25)),
+    ]
+    history[0]["train_updates"] = 1
 
     save_checkpoint(
         path,
@@ -363,11 +515,11 @@ def test_checkpoint_round_trip_preserves_config_stats_state_and_versions(tmp_pat
         260831,
         optimizer=optimizer,
         scheduler=scheduler,
-        epoch=2,
+        epoch=1,
         global_step=1,
         best_teacher_nll=0.25,
-        stale_epochs=1,
-        history=[{"epoch": 1, "validation_teacher_nll": 0.25}],
+        stale_epochs=0,
+        history=history,
     )
     loaded, stats, metadata = load_checkpoint(path, "singles", "dataset-abc")
 
@@ -377,7 +529,7 @@ def test_checkpoint_round_trip_preserves_config_stats_state_and_versions(tmp_pat
     assert stats == _stats()
     assert metadata["training_config"] == TrainingConfig().to_dict()
     assert metadata["seed"] == 260831
-    assert metadata["epoch"] == 2
+    assert metadata["epoch"] == 1
     assert metadata["global_step"] == 1
     assert metadata["model_parameter_count"] == sum(
         parameter.numel() for parameter in model.parameters()
@@ -449,6 +601,226 @@ def test_atomic_checkpoint_failure_preserves_previous_file_and_cleans_temp(
     assert not list(tmp_path.glob(".best.pt.tmp-*"))
 
 
+def _prepared_epoch_transaction(output: Path, previous: dict, following: dict):
+    output.mkdir(exist_ok=True)
+    for name, content in previous.items():
+        (output / name).write_bytes(content)
+    transaction = output / training._EPOCH_TRANSACTION_NAME
+    transaction.mkdir()
+    (transaction / "previous").mkdir()
+    (transaction / "next").mkdir()
+    for name, content in following.items():
+        (transaction / "next" / name).write_bytes(content)
+    return transaction
+
+
+@pytest.mark.parametrize(
+    "failure_target", ["history.csv", "best.pt", "last.pt", "commit.marker"]
+)
+def test_epoch_transaction_failure_restores_previous_coherent_set(
+    tmp_path, monkeypatch, failure_target
+):
+    names = training._EPOCH_ARTIFACTS
+    previous = {name: f"old-{name}".encode() for name in names}
+    following = {name: f"new-{name}".encode() for name in names}
+    output = tmp_path / failure_target.replace(".", "-")
+    transaction = _prepared_epoch_transaction(output, previous, following)
+    original_install = training._install_transaction_artifact
+    original_write = training._atomic_write_bytes
+
+    def injected_install(output_path, transaction_path, name):
+        if name == failure_target:
+            raise OSError(f"injected {name} replacement failure")
+        return original_install(output_path, transaction_path, name)
+
+    def injected_write(path, content):
+        if path.name == failure_target == "commit.marker":
+            raise OSError("injected commit marker replacement failure")
+        return original_write(path, content)
+
+    monkeypatch.setattr(training, "_install_transaction_artifact", injected_install)
+    monkeypatch.setattr(training, "_atomic_write_bytes", injected_write)
+    with pytest.raises(OSError, match="injected"):
+        training._commit_prepared_epoch_transaction(output, transaction, 2)
+
+    assert not transaction.exists()
+    assert {name: (output / name).read_bytes() for name in names} == previous
+
+
+@pytest.mark.parametrize("committed", [False, True])
+def test_leftover_epoch_transaction_recovers_at_defined_commit_point(
+    tmp_path, monkeypatch, committed
+):
+    names = training._EPOCH_ARTIFACTS
+    previous = {name: f"old-{name}".encode() for name in names}
+    following = {name: f"new-{name}".encode() for name in names}
+    output = tmp_path / ("committed" if committed else "prepared")
+    transaction = _prepared_epoch_transaction(output, previous, following)
+    original_remove = training._remove_transaction_tree
+    original_rollback = training._rollback_epoch_transaction
+    original_install = training._install_transaction_artifact
+    if committed:
+        monkeypatch.setattr(
+            training,
+            "_remove_transaction_tree",
+            lambda path: (_ for _ in ()).throw(OSError("injected cleanup failure")),
+        )
+        with pytest.raises(OSError, match="cleanup"):
+            training._commit_prepared_epoch_transaction(output, transaction, 2)
+    else:
+        def fail_second(output_path, transaction_path, name):
+            if name == "best.pt":
+                raise OSError("injected interrupted install")
+            return original_install(output_path, transaction_path, name)
+
+        monkeypatch.setattr(training, "_install_transaction_artifact", fail_second)
+        monkeypatch.setattr(
+            training,
+            "_rollback_epoch_transaction",
+            lambda *args: (_ for _ in ()).throw(OSError("injected rollback interruption")),
+        )
+        with pytest.raises(OSError, match="rollback"):
+            training._commit_prepared_epoch_transaction(output, transaction, 2)
+
+    monkeypatch.setattr(training, "_remove_transaction_tree", original_remove)
+    monkeypatch.setattr(training, "_rollback_epoch_transaction", original_rollback)
+    monkeypatch.setattr(training, "_install_transaction_artifact", original_install)
+    training._recover_epoch_transaction(output)
+
+    expected = following if committed else previous
+    assert not transaction.exists()
+    assert {name: (output / name).read_bytes() for name in names} == expected
+
+
+def test_resume_recovers_interrupted_epoch_before_loading_last_checkpoint(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    output = tmp_path / "resume-recovery"
+    config = TrainingConfig(max_epochs=1, warmup_fraction=0)
+    train_model(
+        _tiny_model(82),
+        [_model_batch()],
+        [_model_batch()],
+        _stats(),
+        "dataset-recovery",
+        82,
+        output,
+        device="cpu",
+        config=config,
+    )
+    previous = {
+        name: (output / name).read_bytes() for name in training._EPOCH_ARTIFACTS
+    }
+    following = {name: f"partial-new-{name}".encode() for name in previous}
+    transaction = _prepared_epoch_transaction(output, previous, following)
+    original_install = training._install_transaction_artifact
+    original_rollback = training._rollback_epoch_transaction
+
+    def fail_second(output_path, transaction_path, name):
+        if name == "best.pt":
+            raise OSError("simulated process interruption")
+        return original_install(output_path, transaction_path, name)
+
+    monkeypatch.setattr(training, "_install_transaction_artifact", fail_second)
+    monkeypatch.setattr(
+        training,
+        "_rollback_epoch_transaction",
+        lambda *args: (_ for _ in ()).throw(OSError("simulated process exit")),
+    )
+    with pytest.raises(OSError, match="process exit"):
+        training._commit_prepared_epoch_transaction(output, transaction, 2)
+    monkeypatch.setattr(training, "_install_transaction_artifact", original_install)
+    monkeypatch.setattr(training, "_rollback_epoch_transaction", original_rollback)
+
+    class NoFetch:
+        def __iter__(self):
+            raise AssertionError("terminal recovery fetched a loader")
+
+        def __len__(self):
+            raise AssertionError("terminal recovery sized a loader")
+
+    result = train_model(
+        _tiny_model(82),
+        NoFetch(),
+        NoFetch(),
+        _stats(),
+        "dataset-recovery",
+        82,
+        output,
+        device="cpu",
+        config=config,
+        resume=True,
+    )
+    assert result["epochs_completed"] == 1
+    assert not transaction.exists()
+    assert {
+        name: (output / name).read_bytes() for name in training._EPOCH_ARTIFACTS
+    } == previous
+
+
+def test_resume_refuses_malformed_epoch_transaction_before_checkpoint_load(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    output = tmp_path / "malformed-recovery"
+    output.mkdir()
+    (output / "last.pt").write_bytes(b"would not load")
+    transaction = output / training._EPOCH_TRANSACTION_NAME
+    transaction.mkdir()
+    (transaction / "journal.json").write_bytes(b"not-json")
+
+    with pytest.raises(RuntimeError, match="journal is malformed"):
+        train_model(
+            _tiny_model(),
+            [],
+            [],
+            _stats(),
+            "dataset-recovery",
+            1,
+            output,
+            device="cpu",
+            config=TrainingConfig(max_epochs=1),
+            resume=True,
+        )
+
+
+def test_resume_refuses_visible_history_outside_the_committed_artifact_set(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    output = tmp_path / "history-tamper"
+    config = TrainingConfig(max_epochs=1, warmup_fraction=0)
+    train_model(
+        _tiny_model(84),
+        [_model_batch()],
+        [_model_batch()],
+        _stats(),
+        "dataset-history",
+        84,
+        output,
+        device="cpu",
+        config=config,
+    )
+    (output / "history.csv").write_bytes(
+        (output / "history.csv").read_bytes() + b"tampered\n"
+    )
+
+    with pytest.raises(ValueError, match="history.csv"):
+        train_model(
+            _tiny_model(84),
+            [],
+            [],
+            _stats(),
+            "dataset-history",
+            84,
+            output,
+            device="cpu",
+            config=config,
+            resume=True,
+        )
+
+
 def test_checkpoint_lock_fails_fast_and_symlink_target_is_rejected(tmp_path):
     path = tmp_path / "best.pt"
     lock = tmp_path / ".best.pt.lock"
@@ -513,7 +885,6 @@ def test_train_model_uses_strict_teacher_nll_ties_and_writes_checkpoints(
 ):
     monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
     values = iter([0.4, 0.4, 0.3])
-    monkeypatch.setattr(training, "train_epoch", lambda *args, **kwargs: _zero_metrics(0.5))
     monkeypatch.setattr(
         training,
         "evaluate_epoch",
@@ -546,6 +917,31 @@ def test_train_model_uses_strict_teacher_nll_ties_and_writes_checkpoints(
     assert best["training_config"] == config.to_dict()
     assert last["history"] == result["history"]
 
+    class NoFetch:
+        def __len__(self):
+            return 1
+
+        def __iter__(self):
+            raise AssertionError("patience-boundary resume fetched a loader")
+
+        def __getitem__(self, index):
+            raise AssertionError("patience-boundary resume fetched a loader")
+
+    resumed = train_model(
+        _tiny_model(),
+        NoFetch(),
+        NoFetch(),
+        _stats(),
+        "dataset-abc",
+        260831,
+        output,
+        device="cpu",
+        config=config,
+        resume=True,
+    )
+    assert resumed["epochs_completed"] == 2
+    assert resumed["global_step"] == 2
+
 
 def test_train_model_smoke_batches_are_total_for_one_invocation_epoch(
     tmp_path, monkeypatch
@@ -570,8 +966,28 @@ def test_train_model_smoke_batches_are_total_for_one_invocation_epoch(
     assert result["history"][0]["train_batches"] == 2
     assert result["history"][0]["validation_batches"] == 2
     assert result["global_step"] == 2
-    load_checkpoint(output / "best.pt", "singles", "dataset-abc")
-    load_checkpoint(output / "last.pt", "singles", "dataset-abc")
+    _, _, best = load_checkpoint(output / "best.pt", "singles", "dataset-abc")
+    _, _, last = load_checkpoint(output / "last.pt", "singles", "dataset-abc")
+    assert best["smoke_batches"] == last["smoke_batches"] == 2
+    assert best["total_updates"] == last["total_updates"] == 2
+    assert best["schedule_plan_hash"] == last["schedule_plan_hash"]
+    assert last["schedule_plan"]["epochs"][0]["update_count"] == 2
+    assert last["scheduler_state"]["_last_lr"] == [0.0]
+
+    with pytest.raises(ValueError, match="smoke_batches|schedule plan"):
+        train_model(
+            _tiny_model(),
+            [_model_batch(), _model_batch(), _model_batch()],
+            [_model_batch(), _model_batch(), _model_batch()],
+            _stats(),
+            "dataset-abc",
+            260831,
+            output,
+            device="cpu",
+            config=TrainingConfig(max_epochs=5, patience=5),
+            smoke_batches=1,
+            resume=True,
+        )
 
 
 def test_resume_matches_uninterrupted_cpu_training_exactly(tmp_path, monkeypatch):
@@ -692,6 +1108,93 @@ def test_train_model_rejects_existing_new_output_external_paths_and_bad_resume_c
         )
 
 
+def test_negative_seed_is_rejected_by_seed_save_and_train(tmp_path, monkeypatch):
+    with pytest.raises(ValueError, match="seed must be nonnegative"):
+        training.seed_everything(-1)
+    with pytest.raises(ValueError, match="seed must be nonnegative"):
+        save_checkpoint(tmp_path / "bad.pt", _tiny_model(), _stats(), "abc", -1)
+
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    with pytest.raises(ValueError, match="seed must be nonnegative"):
+        train_model(
+            _tiny_model(),
+            [_model_batch()],
+            [_model_batch()],
+            _stats(),
+            "abc",
+            -1,
+            tmp_path / "negative",
+            device="cpu",
+            config=TrainingConfig(max_epochs=1),
+        )
+
+
+@pytest.fixture
+def valid_trained_checkpoint(tmp_path, monkeypatch):
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    output = tmp_path / "valid"
+    train_model(
+        _tiny_model(72),
+        [_model_batch(), _model_batch()],
+        [_model_batch()],
+        _stats(),
+        "dataset-valid",
+        72,
+        output,
+        device="cpu",
+        config=TrainingConfig(max_epochs=1, warmup_fraction=0),
+    )
+    return torch.load(output / "last.pt", map_location="cpu", weights_only=True)
+
+
+@pytest.mark.parametrize(
+    "mutation,message",
+    [
+        ("history_schema", "history"),
+        ("history_nan", "history"),
+        ("history_order", "history"),
+        ("best_infinite", "best_teacher_nll"),
+        ("global_scheduler", "scheduler|global_step"),
+        ("stale", "stale"),
+        ("schedule_hash", "schedule plan"),
+        ("version", "versions"),
+        ("negative_seed", "seed"),
+        ("optimizer_shape", "optimizer"),
+    ],
+)
+def test_checkpoint_tamper_matrix_is_rejected(
+    tmp_path, valid_trained_checkpoint, mutation, message
+):
+    payload = valid_trained_checkpoint
+    if mutation == "history_schema":
+        payload["history"][0].pop("train_tokens")
+    elif mutation == "history_nan":
+        payload["history"][0]["validation_teacher_nll"] = float("nan")
+    elif mutation == "history_order":
+        payload["history"].append(dict(payload["history"][0]))
+        payload["epoch"] = 2
+    elif mutation == "best_infinite":
+        payload["best_teacher_nll"] = float("inf")
+    elif mutation == "global_scheduler":
+        payload["global_step"] += 1
+    elif mutation == "stale":
+        payload["stale_epochs"] = 1
+    elif mutation == "schedule_hash":
+        payload["schedule_plan_hash"] = "0" * 64
+    elif mutation == "version":
+        payload["versions"].pop("numpy")
+    elif mutation == "negative_seed":
+        payload["seed"] = -1
+    else:
+        optimizer_state = payload["optimizer_state"]["state"]
+        first = next(iter(optimizer_state.values()))
+        first["exp_avg"] = first["exp_avg"].reshape(-1)[:1]
+    path = tmp_path / f"tampered-{mutation}.pt"
+    torch.save(payload, path)
+
+    with pytest.raises(ValueError, match=message):
+        load_checkpoint(path, "singles", "dataset-valid")
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is not available")
 def test_cuda_a100_bfloat16_train_eval_update_checkpoint_reload(tmp_path):
     device = torch.device("cuda:0")
@@ -738,6 +1241,17 @@ def test_cuda_a100_bfloat16_train_eval_update_checkpoint_reload(tmp_path):
         scheduler=scheduler,
         epoch=1,
         global_step=1,
+        best_teacher_nll=evaluated.teacher_nll,
+        stale_epochs=0,
+        history=[
+            training._history_row(
+                1,
+                1,
+                optimizer.param_groups[0]["lr"],
+                trained,
+                evaluated,
+            )
+        ],
     )
     loaded, stats, metadata = load_checkpoint(path, "singles", "dataset-cuda")
     assert stats == _stats()
