@@ -151,7 +151,9 @@ class LeakFreeLabelContext(nn.Module):
     left/right/unknown embeddings.  Queries contain chart hidden state only.
     There is no label-conditioned recurrence or self-attention after this call,
     so a token's masked key/value cannot influence its own teacher logits either
-    directly or indirectly.
+    directly or indirectly.  All accepted integer label dtypes are normalized
+    to ``torch.long``.  Unsigned labels can represent known 0/1 labels and
+    arbitrary padding, but real unknown labels must use signed ``-1``.
     """
 
     def __init__(self, d_model: int, n_heads: int, dropout: float):
@@ -208,6 +210,7 @@ class LeakFreeLabelContext(nn.Module):
         if labels.device != hidden.device or padding_mask.device != hidden.device:
             raise ValueError("hidden, labels, and padding_mask must share a device")
 
+        labels = labels.to(torch.long)
         real = ~padding_mask
         bad_labels = real & ~((labels == -1) | (labels == 0) | (labels == 1))
         if bad_labels.any():
@@ -370,15 +373,17 @@ class LimbTransformer(nn.Module):
             if tensors[name].shape != expected:
                 raise ValueError(f"{name} must have shape {expected}")
 
-        for name in (
+        index_names = (
             "panel",
             "action",
             "line_state",
             "within_row",
             "row_size",
             "level",
-        ):
+        )
+        for name in index_names:
             _require_integer(name, tensors[name])
+            tensors[name] = tensors[name].to(torch.long)
         if not tensors["continuous"].dtype.is_floating_point:
             raise TypeError("continuous must have a floating dtype")
         if tensors["continuous_missing"].dtype != torch.bool:
@@ -456,11 +461,13 @@ class LimbTransformer(nn.Module):
         panel = self._safe_tokens(tensors["panel"], padding_mask)
         action = self._safe_tokens(tensors["action"], padding_mask)
         line_state = self._safe_tokens(tensors["line_state"], padding_mask)
-        binary = self._safe_tokens(tensors["binary"], padding_mask).to(torch.long)
+        binary = self._safe_tokens(
+            tensors["binary"].to(torch.long), padding_mask
+        )
         continuous = self._safe_tokens(tensors["continuous"], padding_mask)
         continuous_missing = self._safe_tokens(
-            tensors["continuous_missing"], padding_mask
-        ).to(torch.long)
+            tensors["continuous_missing"].to(torch.long), padding_mask
+        )
         within_row = self._safe_tokens(tensors["within_row"], padding_mask)
         row_size = self._safe_tokens(tensors["row_size"], padding_mask)
 

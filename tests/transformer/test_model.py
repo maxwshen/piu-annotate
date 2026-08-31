@@ -225,6 +225,57 @@ def test_nonfinite_real_continuous_value_is_rejected_with_its_index():
         LimbTransformer(_tiny_config())(batch, batch["labels"])
 
 
+def test_int16_indices_and_int8_labels_match_int64_with_unknown_and_padding():
+    torch.manual_seed(5)
+    model = LimbTransformer(_tiny_config()).eval()
+    batch = _batch(lengths=(3, 1))
+    batch["labels"][0, 1] = -1
+    narrow = {
+        name: value.clone() if torch.is_tensor(value) else list(value)
+        for name, value in batch.items()
+    }
+    for name in (
+        "panel",
+        "action",
+        "line_state",
+        "within_row",
+        "row_size",
+        "level",
+    ):
+        narrow[name] = narrow[name].to(torch.int16)
+    narrow["labels"] = narrow["labels"].to(torch.int8)
+    narrow["labels"][narrow["padding_mask"]] = 127
+
+    with torch.no_grad():
+        expected = model(batch, batch["labels"])
+        actual = model(narrow, narrow["labels"])
+
+    _assert_output_close(actual, expected)
+
+
+def test_uint8_known_labels_and_wrapped_padding_match_int64_context():
+    torch.manual_seed(7)
+    model = LimbTransformer(_tiny_config()).eval()
+    batch = _batch(lengths=(2, 1))
+    unsigned_labels = batch["labels"].clamp_min(0).to(torch.uint8)
+    unsigned_labels[batch["padding_mask"]] = 255
+
+    with torch.no_grad():
+        expected = model(batch, batch["labels"])
+        actual = model(batch, unsigned_labels)
+
+    _assert_output_close(actual, expected)
+
+
+def test_uint8_wrapped_unknown_at_real_position_is_rejected_explicitly():
+    batch = _batch(lengths=(2, 1))
+    labels = batch["labels"].clamp_min(0).to(torch.uint8)
+    labels[0, 1] = 255
+
+    with pytest.raises(ValueError, match=r"labels.*0.*1.*255.*-1 \(unknown\)"):
+        LimbTransformer(_tiny_config())(batch, labels)
+
+
 def test_arbitrary_padded_values_do_not_change_any_real_output():
     torch.manual_seed(11)
     model = LimbTransformer(_tiny_config()).eval()
