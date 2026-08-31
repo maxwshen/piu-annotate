@@ -11,6 +11,7 @@ import json
 import math
 import os
 from pathlib import Path
+import random
 import re
 import shutil
 import subprocess
@@ -18,6 +19,10 @@ import unicodedata
 
 import numpy as np
 import pandas as pd
+import torch
+
+from piu_annotate.formats.chart import ChartStruct
+from piu_annotate.ml.featurizers import ChartStructFeaturizer
 
 from .artifacts import (
     annotation_hash,
@@ -30,6 +35,31 @@ from .artifacts import (
 
 SCHEMA_VERSION = "limbuse-canonical-dataset-v1"
 DEFAULT_RATIOS = (0.70, 0.15, 0.15)
+ACTION_VOCAB = {"padding": 0, "tap": 1, "hold_start": 2}
+LINE_STATE_VOCAB = {
+    "empty": 0,
+    "tap": 1,
+    "hold_start": 2,
+    "hold_release": 3,
+    "active_hold": 4,
+}
+PANEL_VOCAB_SIZES = {"singles": 5, "doubles": 10}
+ACTION_VOCAB_SIZE = len(ACTION_VOCAB)
+LINE_STATE_VOCAB_SIZE = len(LINE_STATE_VOCAB)
+CONTINUOUS_FEATURES = (
+    "same_panel_elapsed",
+    "prior_downpress_elapsed",
+    "beat_delta",
+    "time_delta",
+)
+BINARY_FEATURES = (
+    "active_hold_or_release",
+    "prior_only_release",
+    "bracketable",
+    "repeats_previous",
+    "repeats_next",
+    "multihit",
+)
 REQUIRED_COLUMNS = (
     "Time",
     "Beat",
@@ -81,6 +111,47 @@ MASKED_COLUMNS = (
     "is_downpress",
     "split",
 )
+
+
+@dataclass(frozen=True)
+class ArrowSequence:
+    """Label-free chart features and targets aligned to prediction coordinates."""
+
+    chart_id: str
+    mode: str
+    panel: np.ndarray
+    action: np.ndarray
+    line_state: np.ndarray
+    binary: np.ndarray
+    continuous: np.ndarray
+    continuous_missing: np.ndarray
+    within_row: np.ndarray
+    row_size: np.ndarray
+    level: int
+    labels: np.ndarray
+    label_mask: np.ndarray
+    row_indices: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.panel)
+
+
+@dataclass(frozen=True)
+class NormalizationStats:
+    """JSON-safe population normalization statistics."""
+
+    mean: tuple[float, ...]
+    std: tuple[float, ...]
+
+    def to_dict(self) -> dict[str, list[float]]:
+        return {"mean": list(self.mean), "std": list(self.std)}
+
+    @classmethod
+    def from_dict(cls, values) -> "NormalizationStats":
+        return cls(
+            mean=tuple(float(value) for value in values["mean"]),
+            std=tuple(float(value) for value in values["std"]),
+        )
 
 
 @dataclass(frozen=True)
@@ -784,10 +855,419 @@ def build_canonical_dataset(config: DatasetBuildConfig) -> dict:
             raise
 
 
+def _log_timing_features(values) -> tuple[np.ndarray, np.ndarray]:
+    """Log finite nonnegative timing values without clipping valid values."""
+    raw = np.asarray(values, dtype=np.float64)
+    valid = np.isfinite(raw) & (raw >= 0)
+    transformed = np.zeros(raw.shape, dtype=np.float64)
+    transformed[valid] = np.log1p(raw[valid])
+    return transformed, ~valid
+
+
+def chart_to_sequence(chart_id, csv_path) -> ArrowSequence:
+    """Extract one token per downpress in featurizer prediction order."""
+    path = Path(csv_path)
+    if not path.is_file():
+        raise FileNotFoundError(f"canonical chart is missing: {path}")
+    try:
+        chart = ChartStruct.from_file(str(path))
+    except Exception as error:
+        raise ValueError(f"could not load chart {chart_id} from {path}: {error}") from error
+    prediction_coordinates = chart.get_prediction_coordinates()
+    if not prediction_coordinates:
+        raise ValueError(
+            f"chart {chart_id} has no downpress prediction coordinates: {path}"
+        )
+
+    try:
+        featurizer = ChartStructFeaturizer(chart)
+    except Exception as error:
+        raise ValueError(f"could not featurize chart {chart_id} from {path}: {error}") from error
+    points = featurizer.arrowdatapoints_without_3
+    coordinates = featurizer.pred_coords
+    if len(points) != len(coordinates):
+        raise ValueError(
+            f"chart {chart_id} featurizer returned {len(points)} points for "
+            f"{len(coordinates)} prediction coordinates"
+        )
+
+    panels_per_line = PANEL_VOCAB_SIZES[featurizer.singles_or_doubles]
+    row_sizes: dict[int, int] = {}
+    for coordinate in coordinates:
+        row_sizes[coordinate.row_idx] = row_sizes.get(coordinate.row_idx, 0) + 1
+    row_offsets: dict[int, int] = {}
+
+    panels = []
+    actions = []
+    line_states = []
+    binary = []
+    continuous = []
+    continuous_missing = []
+    within_rows = []
+    sizes = []
+    labels = []
+    row_indices = []
+    previous_beat = None
+    previous_time = None
+    for point, coordinate in zip(points, coordinates, strict=True):
+        row = chart.df.iloc[coordinate.row_idx]
+        beat = float(row["Beat"])
+        time = float(row["Time"])
+        beat_delta = -1 if previous_beat is None else beat - previous_beat
+        time_delta = -1 if previous_time is None else time - previous_time
+        transformed, missing = _log_timing_features(
+            (
+                point.time_since_last_same_arrow_use,
+                point.time_since_prev_downpress,
+                beat_delta,
+                time_delta,
+            )
+        )
+
+        line_state = [int(symbol) for symbol in point.line_with_active_holds]
+        if len(line_state) != panels_per_line or any(
+            state < 0 or state >= LINE_STATE_VOCAB_SIZE for state in line_state
+        ):
+            raise ValueError(f"chart {chart_id} has an invalid active line state")
+        action = int(point.arrow_symbol)
+        if action not in (1, 2):
+            raise ValueError(
+                f"chart {chart_id} prediction coordinate has invalid action {action}"
+            )
+
+        annotation = row.get("Limb annotation", "")
+        label_symbol = (
+            annotation[coordinate.limb_idx]
+            if isinstance(annotation, str) and coordinate.limb_idx < len(annotation)
+            else "?"
+        )
+        label = {"l": 0, "r": 1}.get(label_symbol, -1)
+        offset = row_offsets.get(coordinate.row_idx, 0)
+        row_offsets[coordinate.row_idx] = offset + 1
+
+        panels.append(coordinate.arrow_pos)
+        actions.append(action)
+        line_states.append(line_state)
+        binary.append(
+            (
+                bool(point.active_hold_idxs),
+                bool(point.prior_line_only_releases_hold_on_this_arrow),
+                bool(point.line_is_bracketable),
+                bool(point.line_repeats_previous_downpress_line),
+                bool(point.line_repeats_next_downpress_line),
+                point.num_downpress_in_line > 1,
+            )
+        )
+        continuous.append(transformed)
+        continuous_missing.append(missing)
+        within_rows.append(offset)
+        sizes.append(row_sizes[coordinate.row_idx])
+        labels.append(label)
+        row_indices.append(coordinate.row_idx)
+        previous_beat = beat
+        previous_time = time
+
+    return ArrowSequence(
+        chart_id=str(chart_id),
+        mode=featurizer.singles_or_doubles,
+        panel=np.asarray(panels, dtype=np.int64),
+        action=np.asarray(actions, dtype=np.int64),
+        line_state=np.asarray(line_states, dtype=np.int64),
+        binary=np.asarray(binary, dtype=np.bool_),
+        continuous=np.asarray(continuous, dtype=np.float64),
+        continuous_missing=np.asarray(continuous_missing, dtype=np.bool_),
+        within_row=np.asarray(within_rows, dtype=np.int64),
+        row_size=np.asarray(sizes, dtype=np.int64),
+        level=int(chart.get_chart_level()),
+        labels=np.asarray(labels, dtype=np.int64),
+        label_mask=np.asarray(labels, dtype=np.int64) >= 0,
+        row_indices=np.asarray(row_indices, dtype=np.int64),
+    )
+
+
+def _validated_continuous(sequence: ArrowSequence) -> tuple[np.ndarray, np.ndarray]:
+    values = np.asarray(sequence.continuous, dtype=np.float64)
+    missing = np.asarray(sequence.continuous_missing, dtype=np.bool_)
+    expected = (len(sequence), len(CONTINUOUS_FEATURES))
+    if values.shape != expected or missing.shape != expected:
+        raise ValueError(
+            f"sequence {sequence.chart_id} continuous features must have shape {expected}"
+        )
+    if np.any(~missing & ~np.isfinite(values)):
+        raise ValueError(
+            f"sequence {sequence.chart_id} has nonfinite continuous values not marked missing"
+        )
+    return values, missing
+
+
+def fit_normalization(sequences) -> NormalizationStats:
+    """Fit per-feature population statistics using only unmasked values."""
+    items = list(sequences)
+    if not items or not any(len(sequence) for sequence in items):
+        raise ValueError("normalization requires at least one non-empty sequence")
+    values_by_feature: list[list[np.ndarray]] = [
+        [] for _ in range(len(CONTINUOUS_FEATURES))
+    ]
+    valid_count = 0
+    for sequence in items:
+        values, missing = _validated_continuous(sequence)
+        for feature_idx in range(len(CONTINUOUS_FEATURES)):
+            feature_values = values[~missing[:, feature_idx], feature_idx]
+            if feature_values.size:
+                values_by_feature[feature_idx].append(feature_values)
+                valid_count += feature_values.size
+    if valid_count == 0:
+        raise ValueError("normalization input has no valid continuous values")
+
+    means = []
+    standard_deviations = []
+    for chunks in values_by_feature:
+        if not chunks:
+            means.append(0.0)
+            standard_deviations.append(1.0)
+            continue
+        feature = np.concatenate(chunks)
+        mean = float(np.mean(feature))
+        standard_deviation = float(np.std(feature, ddof=0))
+        if not math.isfinite(mean) or not math.isfinite(standard_deviation):
+            raise ValueError("normalization statistics are not finite")
+        means.append(mean)
+        standard_deviations.append(standard_deviation or 1.0)
+    return NormalizationStats(tuple(means), tuple(standard_deviations))
+
+
+def collate_sequences(items, stats: NormalizationStats) -> dict:
+    """Zero-pad same-mode sequences into finite, device-neutral CPU tensors."""
+    sequences = list(items)
+    if not sequences:
+        raise ValueError("collation requires at least one sequence")
+    if any(len(sequence) == 0 for sequence in sequences):
+        empty_ids = ", ".join(sequence.chart_id for sequence in sequences if not len(sequence))
+        raise ValueError(f"cannot collate empty sequences: {empty_ids}")
+    modes = {sequence.mode for sequence in sequences}
+    if len(modes) != 1:
+        raise ValueError("all sequences in a batch must have the same mode")
+    if stats is None:
+        raise TypeError("stats must be NormalizationStats")
+    mean = np.asarray(stats.mean, dtype=np.float64)
+    std = np.asarray(stats.std, dtype=np.float64)
+    feature_count = len(CONTINUOUS_FEATURES)
+    if (
+        mean.shape != (feature_count,)
+        or std.shape != (feature_count,)
+        or not np.isfinite(mean).all()
+        or not np.isfinite(std).all()
+        or np.any(std <= 0)
+    ):
+        raise ValueError("normalization statistics must be finite positive feature vectors")
+
+    batch_size = len(sequences)
+    lengths = np.asarray([len(sequence) for sequence in sequences], dtype=np.int64)
+    max_length = int(lengths.max())
+    mode = next(iter(modes))
+    if mode not in PANEL_VOCAB_SIZES:
+        raise ValueError(f"unsupported sequence mode: {mode}")
+    panel_count = PANEL_VOCAB_SIZES[mode]
+    arrays = {
+        "panel": np.zeros((batch_size, max_length), dtype=np.int64),
+        "action": np.zeros((batch_size, max_length), dtype=np.int64),
+        "line_state": np.zeros((batch_size, max_length, panel_count), dtype=np.int64),
+        "binary": np.zeros((batch_size, max_length, len(BINARY_FEATURES)), dtype=np.float32),
+        "continuous": np.zeros((batch_size, max_length, feature_count), dtype=np.float32),
+        "continuous_missing": np.zeros((batch_size, max_length, feature_count), dtype=np.bool_),
+        "within_row": np.zeros((batch_size, max_length), dtype=np.int64),
+        "row_size": np.zeros((batch_size, max_length), dtype=np.int64),
+        "labels": np.full((batch_size, max_length), -1, dtype=np.int64),
+        "label_mask": np.zeros((batch_size, max_length), dtype=np.bool_),
+        "row_indices": np.full((batch_size, max_length), -1, dtype=np.int64),
+        "padding_mask": np.ones((batch_size, max_length), dtype=np.bool_),
+    }
+    for batch_idx, sequence in enumerate(sequences):
+        length = len(sequence)
+        values, missing = _validated_continuous(sequence)
+        if np.asarray(sequence.line_state).shape != (length, panel_count):
+            raise ValueError(
+                f"sequence {sequence.chart_id} line state does not match {sequence.mode} mode"
+            )
+        normalized = np.zeros_like(values)
+        valid = ~missing
+        normalized[valid] = np.broadcast_to(
+            (values - mean) / std, values.shape
+        )[valid]
+        if not np.isfinite(normalized).all():
+            raise ValueError(
+                f"sequence {sequence.chart_id} produced nonfinite normalized values"
+            )
+        arrays["panel"][batch_idx, :length] = sequence.panel
+        arrays["action"][batch_idx, :length] = sequence.action
+        arrays["line_state"][batch_idx, :length] = sequence.line_state
+        arrays["binary"][batch_idx, :length] = sequence.binary
+        arrays["continuous"][batch_idx, :length] = normalized
+        arrays["continuous_missing"][batch_idx, :length] = missing
+        arrays["within_row"][batch_idx, :length] = sequence.within_row
+        arrays["row_size"][batch_idx, :length] = sequence.row_size
+        arrays["labels"][batch_idx, :length] = sequence.labels
+        arrays["label_mask"][batch_idx, :length] = sequence.label_mask
+        arrays["row_indices"][batch_idx, :length] = sequence.row_indices
+        arrays["padding_mask"][batch_idx, :length] = False
+
+    tensor_batch = {name: torch.from_numpy(value) for name, value in arrays.items()}
+    tensor_batch.update(
+        {
+            "chart_ids": [sequence.chart_id for sequence in sequences],
+            "modes": [sequence.mode for sequence in sequences],
+            "lengths": torch.from_numpy(lengths),
+            "level": torch.tensor(
+                [sequence.level for sequence in sequences], dtype=torch.long
+            ),
+        }
+    )
+    return tensor_batch
+
+
+class ManifestSequenceDataset(torch.utils.data.Dataset):
+    """Sequences selected exclusively from a canonical dataset manifest."""
+
+    def __init__(self, dataset_root, split: str, mode: str | None = None):
+        if split not in {"train", "val", "test"}:
+            raise ValueError("split must be one of: train, val, test")
+        if mode not in {None, "singles", "doubles"}:
+            raise ValueError("mode must be singles, doubles, or None")
+        self.dataset_root = Path(dataset_root)
+        self._resolved_root = self.dataset_root.resolve(strict=True)
+        manifest = load_manifest(self.dataset_root)
+        selected = manifest.loc[manifest["split"] == split]
+        if mode is not None:
+            selected = selected.loc[selected["mode"] == mode]
+        if selected.empty:
+            suffix = f" and mode {mode}" if mode else ""
+            raise ValueError(f"no canonical charts for split {split}{suffix}")
+
+        records = []
+        for row in selected.itertuples(index=False):
+            path = self.dataset_root / row.canonical_path
+            resolved = path.resolve(strict=True)
+            if not _path_is_below(resolved, self._resolved_root):
+                raise ValueError(
+                    f"canonical chart resolves outside dataset root: {row.canonical_path}"
+                )
+            length = int(row.arrow_count)
+            if length <= 0:
+                raise ValueError(
+                    f"canonical chart {row.chart_id} has no prediction tokens"
+                )
+            records.append((str(row.chart_id), path, length))
+        self._records = tuple(records)
+        self.lengths = tuple(record[2] for record in records)
+
+    def __len__(self) -> int:
+        return len(self._records)
+
+    def __getitem__(self, index) -> ArrowSequence:
+        chart_id, path, expected_length = self._records[index]
+        resolved = path.resolve(strict=True)
+        if not _path_is_below(resolved, self._resolved_root):
+            relative = path.relative_to(self.dataset_root)
+            raise ValueError(
+                f"canonical chart resolves outside dataset root: {relative}"
+            )
+        sequence = chart_to_sequence(chart_id, path)
+        if len(sequence) != expected_length:
+            raise ValueError(
+                f"canonical chart {chart_id} contains {len(sequence)} tokens, "
+                f"manifest declares {expected_length}"
+            )
+        return sequence
+
+
+class LengthBucketBatchSampler:
+    """Deterministic length buckets packed by padded-token budget.
+
+    A sequence longer than the budget is emitted alone; no multi-item batch
+    can exceed ``max_batch_tokens``.
+    """
+
+    def __init__(
+        self,
+        lengths,
+        max_batch_tokens: int,
+        *,
+        bucket_size: int = 128,
+        seed: int = 0,
+        shuffle: bool = True,
+    ):
+        self.lengths = tuple(int(length) for length in lengths)
+        if not self.lengths:
+            raise ValueError("lengths must contain at least one sequence")
+        if any(length <= 0 for length in self.lengths):
+            raise ValueError("all sequence lengths must be positive")
+        if max_batch_tokens <= 0:
+            raise ValueError("max_batch_tokens must be positive")
+        if bucket_size <= 0:
+            raise ValueError("bucket_size must be positive")
+        self.max_batch_tokens = int(max_batch_tokens)
+        self.bucket_size = int(bucket_size)
+        self.seed = int(seed)
+        self.shuffle = bool(shuffle)
+        self.epoch = 0
+
+    def set_epoch(self, epoch: int) -> None:
+        self.epoch = int(epoch)
+
+    def _batches(self) -> list[list[int]]:
+        ordered = sorted(range(len(self.lengths)), key=lambda idx: (self.lengths[idx], idx))
+        buckets = [
+            ordered[start : start + self.bucket_size]
+            for start in range(0, len(ordered), self.bucket_size)
+        ]
+        if self.shuffle:
+            rng = random.Random(self.seed + self.epoch)
+            for bucket in buckets:
+                rng.shuffle(bucket)
+            rng.shuffle(buckets)
+        traversal = [index for bucket in buckets for index in bucket]
+
+        batches: list[list[int]] = []
+        current: list[int] = []
+        current_max = 0
+        for index in traversal:
+            length = self.lengths[index]
+            candidate_max = max(current_max, length)
+            if current and candidate_max * (len(current) + 1) > self.max_batch_tokens:
+                batches.append(current)
+                current = []
+                current_max = 0
+            current.append(index)
+            current_max = max(current_max, length)
+        if current:
+            batches.append(current)
+        return batches
+
+    def __iter__(self):
+        return iter(self._batches())
+
+    def __len__(self) -> int:
+        return len(self._batches())
+
+
 __all__ = [
+    "ACTION_VOCAB",
+    "ACTION_VOCAB_SIZE",
+    "BINARY_FEATURES",
+    "CONTINUOUS_FEATURES",
+    "LINE_STATE_VOCAB",
+    "LINE_STATE_VOCAB_SIZE",
+    "PANEL_VOCAB_SIZES",
+    "ArrowSequence",
     "DatasetBuildConfig",
+    "LengthBucketBatchSampler",
+    "ManifestSequenceDataset",
+    "NormalizationStats",
     "assign_group_splits",
     "build_canonical_dataset",
+    "chart_to_sequence",
+    "collate_sequences",
     "dataset_checksum",
+    "fit_normalization",
     "load_manifest",
 ]
