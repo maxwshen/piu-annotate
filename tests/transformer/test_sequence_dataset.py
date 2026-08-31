@@ -103,6 +103,28 @@ def test_chart_to_sequence_binary_features_follow_documented_order(tmp_path):
     ]
 
 
+def test_chart_to_sequence_sets_bracket_and_neighbor_repeat_columns(tmp_path):
+    path = _write_rows(
+        tmp_path / "bracket-repeats.csv",
+        time=[0.0, 1.0],
+        beat=[0.0, 1.0],
+        line=["`10100", "`10100"],
+        active=["`10100", "`10100"],
+        labels=["lr", "rl"],
+    )
+
+    sequence = chart_to_sequence("bracket-repeats", path)
+
+    # Binary order: active hold/release, prior-only release, bracketable,
+    # repeats previous, repeats next, multihit.
+    assert sequence.binary.tolist() == [
+        [False, False, True, False, True, True],
+        [False, False, True, False, True, True],
+        [False, False, True, True, False, True],
+        [False, False, True, True, False, True],
+    ]
+
+
 def test_chart_to_sequence_retains_double_panel_identity_and_bounded_categories(tmp_path):
     path = _write_rows(
         tmp_path / "double.csv",
@@ -195,7 +217,19 @@ def test_collate_pads_normalizes_and_does_not_mutate_inputs(write_chart):
     assert batch["lengths"].tolist() == [2, 1]
     assert batch["padding_mask"].tolist() == [[False, False], [False, True]]
     assert batch["labels"].tolist() == [[0, -1], [0, -1]]
+    assert batch["label_mask"].tolist() == [[True, False], [True, False]]
     assert batch["row_indices"].tolist() == [[0, 1], [0, -1]]
+    for name in (
+        "panel",
+        "action",
+        "line_state",
+        "binary",
+        "continuous",
+        "continuous_missing",
+        "within_row",
+        "row_size",
+    ):
+        assert torch.count_nonzero(batch[name][1, 1:]).item() == 0, name
     assert torch.isfinite(batch["continuous"]).all()
     assert all(value.device.type == "cpu" for value in batch.values() if torch.is_tensor(value))
     for name, value in before.items():
