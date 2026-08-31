@@ -9,6 +9,7 @@ from .artifacts import (
     mask_special_labels,
     source_revision_date,
 )
+from .baseline import LGBMSplit, build_lgbm_split, train_clean_suite
 from .dataset import (
     ACTION_VOCAB,
     ACTION_VOCAB_SIZE,
@@ -39,6 +40,9 @@ __all__ = [
     "choose_canonical",
     "mask_special_labels",
     "source_revision_date",
+    "LGBMSplit",
+    "build_lgbm_split",
+    "train_clean_suite",
     "ACTION_VOCAB",
     "ACTION_VOCAB_SIZE",
     "BINARY_FEATURES",
