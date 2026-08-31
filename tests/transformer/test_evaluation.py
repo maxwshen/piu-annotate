@@ -512,6 +512,7 @@ def test_panel_is_consistent_arrow_metadata_across_experiments():
         ("model_id", "/absolute/checkpoint", "model_id.*absolute"),
         ("seed", -1, "seed"),
         ("seed", 1.0, "seed"),
+        ("seed", "__PIU_NULL_SEED__", "seed"),
         ("runtime_seconds", -0.1, "runtime_seconds"),
         ("runtime_seconds", np.inf, "finite"),
         ("post_tactics", 0, "post_tactics"),
@@ -734,29 +735,30 @@ def test_prediction_schema_drives_lossless_typed_csv_round_trip(
     evaluation_repository,
 ):
     output = evaluation_repository / "typed-evaluation"
+    identifiers = [
+        ("NA", "N/A"),
+        ("N/A", "NULL"),
+        ("NULL", "NaN"),
+        ("NaN", "null"),
+        ("null", "NA"),
+        ("__PIU_NULL_SEED__", "__PIU_NULL_SEED__"),
+    ]
     records = [
         _record(
-            chart_id="a",
-            model_family="lightgbm",
-            model_id="suite-a",
-            seed=None,
-            action="hold_start",
-            multihit=True,
-            active_hold=False,
-            bracketable=True,
-            runtime_seconds=0.0,
-        ),
-        _record(
-            chart_id="b",
-            seed=7,
-            multihit=False,
-            active_hold=True,
-            bracketable=False,
-            prob_right=0.75,
-            prediction=1,
-            label=1,
-            runtime_seconds=1.25,
-        ),
+            chart_id=chart_id,
+            model_family="lightgbm" if index == 0 else "transformer",
+            model_id=model_id,
+            seed=None if index in {0, 5} else index,
+            action="hold_start" if index % 2 else "tap",
+            multihit=bool(index % 2),
+            active_hold=bool((index + 1) % 2),
+            bracketable=bool(index % 3),
+            prob_right=0.75 if index % 2 else 0.25,
+            prediction=1 if index % 2 else 0,
+            label=1 if index % 2 else 0,
+            runtime_seconds=index + 0.25,
+        )
+        for index, (chart_id, model_id) in enumerate(identifiers)
     ]
 
     write_evaluation(records, output)
@@ -776,7 +778,10 @@ def test_prediction_schema_drives_lossless_typed_csv_round_trip(
         "logical_type": "integer",
         "nullable": True,
         "domain": {"minimum": 0},
-        "csv": {"pandas_dtype": "Int64", "null_token": ""},
+        "csv": {
+            "pandas_dtype": "Int64",
+            "null_token": "__PIU_NULL_SEED__",
+        },
     }
     assert [name for name, column in by_name.items() if column["nullable"]] == [
         "seed"
@@ -784,20 +789,31 @@ def test_prediction_schema_drives_lossless_typed_csv_round_trip(
     assert by_name["mode"]["domain"] == {"enum": ["singles", "doubles"]}
     assert by_name["post_tactics"]["domain"] == {"enum": [False, True]}
 
+    dtypes = {
+        column["name"]: column["csv"]["pandas_dtype"] for column in schema
+    }
+    null_values = {
+        column["name"]: [column["csv"]["null_token"]]
+        for column in schema
+        if column["nullable"]
+    }
     round_trip = pd.read_csv(
         output / "predictions.csv",
-        dtype={column["name"]: column["csv"]["pandas_dtype"] for column in schema},
-        keep_default_na=True,
+        dtype=dtypes,
+        keep_default_na=False,
+        na_values=null_values,
     )
-    expected = records_to_frame(records).sort_values(
-        list(PREDICTION_KEY_COLUMNS), kind="stable", na_position="first"
-    ).reset_index(drop=True)
-    assert round_trip["seed"].tolist()[0] is pd.NA
-    for column in PREDICTION_COLUMNS:
-        if column == "seed":
-            assert round_trip[column].tolist()[1:] == expected[column].tolist()[1:]
-        else:
-            assert round_trip[column].tolist() == expected[column].tolist()
+    expected = (
+        records_to_frame(records)
+        .sort_values(
+            list(PREDICTION_KEY_COLUMNS), kind="stable", na_position="first"
+        )
+        .reset_index(drop=True)
+        .astype(dtypes)
+    )
+    pd.testing.assert_frame_equal(round_trip, expected)
+    assert set(round_trip["chart_id"]) == {value[0] for value in identifiers}
+    assert set(round_trip["model_id"]) == {value[1] for value in identifiers}
 
 
 def test_writer_is_immutable_without_rebuild_and_rebuilds_owned_output(
@@ -817,6 +833,9 @@ def test_writer_is_immutable_without_rebuild_and_rebuilds_owned_output(
     assert predictions["chart_id"].tolist() == ["replacement"]
     assert not (output / ".old").exists()
     assert not (output.parent / f".{output.name}.backup").exists()
+    assert not (
+        output.parent / f".{output.name}.backup-owner.json"
+    ).exists()
 
 
 def test_writer_refuses_to_rebuild_an_unowned_directory(evaluation_repository):
@@ -847,14 +866,14 @@ def test_writer_failure_cleans_its_stage_and_preserves_installed_output(
     output = evaluation_repository / "evaluation"
     write_evaluation(_writer_records(), output)
     before = {path.name: path.read_bytes() for path in output.iterdir()}
-    original_write_bytes = evaluation._write_bytes
+    original_open = evaluation.os.open
 
-    def fail_on_slices(path, payload):
-        if Path(path).name == "slices.csv":
+    def fail_on_slices(path, flags, mode=0o777, *, dir_fd=None):
+        if path == "slices.csv":
             raise OSError("injected slices failure")
-        return original_write_bytes(path, payload)
+        return original_open(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(evaluation, "_write_bytes", fail_on_slices)
+    monkeypatch.setattr(evaluation.os, "open", fail_on_slices)
 
     with pytest.raises(OSError, match="injected slices failure"):
         write_evaluation(_writer_records(), output, rebuild=True)
@@ -864,11 +883,79 @@ def test_writer_failure_cleans_its_stage_and_preserves_installed_output(
     assert not (output.parent / f".{output.name}.backup").exists()
 
 
+def test_writer_pins_stage_fd_and_preserves_rebound_entries(
+    evaluation_repository, monkeypatch
+):
+    output = evaluation_repository / "evaluation"
+    outside = evaluation_repository.parent / "outside-stage-target"
+    outside.mkdir()
+    original_open = evaluation.os.open
+    captured = {}
+
+    def rebind_after_predictions_open(path, flags, mode=0o777, *, dir_fd=None):
+        descriptor = original_open(path, flags, mode, dir_fd=dir_fd)
+        if path == "predictions.csv" and not captured:
+            stage = next(output.parent.glob(f".{output.name}.staging-*"))
+            stolen = stage.with_name(f"{stage.name}-stolen")
+            stage.rename(stolen)
+            stage.symlink_to(outside, target_is_directory=True)
+            captured.update(stage=stage, stolen=stolen)
+        return descriptor
+
+    monkeypatch.setattr(evaluation.os, "open", rebind_after_predictions_open)
+
+    with pytest.raises(RuntimeError, match="staging directory identity changed"):
+        write_evaluation(_writer_records(), output)
+
+    assert not output.exists()
+    assert captured["stage"].is_symlink()
+    assert captured["stage"].resolve() == outside.resolve()
+    assert captured["stolen"].is_dir()
+    assert {path.name for path in captured["stolen"].iterdir()} == {
+        "predictions.csv",
+        "metrics.json",
+        "slices.csv",
+        "metadata.json",
+    }
+    assert not list(outside.iterdir())
+
+
+def test_writer_refuses_future_staging_file_symlink_without_deleting_it(
+    evaluation_repository, monkeypatch
+):
+    output = evaluation_repository / "evaluation"
+    outside_file = evaluation_repository.parent / "outside-metrics.json"
+    outside_file.write_bytes(b"outside\n")
+    original_open = evaluation.os.open
+    captured = {}
+
+    def preplant_metrics_symlink(path, flags, mode=0o777, *, dir_fd=None):
+        descriptor = original_open(path, flags, mode, dir_fd=dir_fd)
+        if path == "predictions.csv" and not captured:
+            stage = next(output.parent.glob(f".{output.name}.staging-*"))
+            planted = stage / "metrics.json"
+            planted.symlink_to(outside_file)
+            captured.update(stage=stage, planted=planted)
+        return descriptor
+
+    monkeypatch.setattr(evaluation.os, "open", preplant_metrics_symlink)
+
+    with pytest.raises(RuntimeError, match="staging file entry already exists"):
+        write_evaluation(_writer_records(), output)
+
+    assert not output.exists()
+    assert outside_file.read_bytes() == b"outside\n"
+    assert captured["stage"].is_dir()
+    assert captured["planted"].is_symlink()
+    assert captured["planted"].resolve() == outside_file.resolve()
+
+
 def test_writer_reports_committed_success_when_old_backup_cleanup_is_deferred(
     evaluation_repository, monkeypatch
 ):
     output = evaluation_repository / "evaluation"
     backup = output.parent / f".{output.name}.backup"
+    owner = output.parent / f".{output.name}.backup-owner.json"
     write_evaluation(_writer_records(), output)
     old = {path.name: path.read_bytes() for path in output.iterdir()}
     original_rmtree = artifact_primitives.shutil.rmtree
@@ -896,12 +983,14 @@ def test_writer_reports_committed_success_when_old_backup_cleanup_is_deferred(
         "replacement"
     ]
     assert {path.name: path.read_bytes() for path in backup.iterdir()} == old
+    assert owner.is_file()
 
     write_evaluation(
         [_record(chart_id="final", chart_length=1)], output, rebuild=True
     )
     assert pd.read_csv(output / "predictions.csv")["chart_id"].tolist() == ["final"]
     assert not backup.exists()
+    assert not owner.exists()
 
 
 def test_writer_fails_fast_when_the_per_output_lock_is_held(evaluation_repository):

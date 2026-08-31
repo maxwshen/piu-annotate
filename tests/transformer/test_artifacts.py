@@ -1,4 +1,5 @@
 from datetime import date
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -108,6 +109,7 @@ def test_atomic_replace_cleanup_failure_is_committed_with_recoverable_backup(
     staged = tmp_path / "staged"
     output = tmp_path / "output"
     backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
     staged.mkdir()
     output.mkdir()
     (staged / "new.txt").write_text("new")
@@ -131,6 +133,15 @@ def test_atomic_replace_cleanup_failure_is_committed_with_recoverable_backup(
     assert result.backup_path == backup
     assert (output / "new.txt").read_text() == "new"
     assert (backup / "old.txt").read_text() == "old"
+    owner_metadata = json.loads(owner.read_text(encoding="utf-8"))
+    backup_stat = backup.stat()
+    assert owner_metadata == {
+        "backup_dev": backup_stat.st_dev,
+        "backup_ino": backup_stat.st_ino,
+        "backup_name": ".output.backup",
+        "output_name": "output",
+        "version": 1,
+    }
 
     next_staged = tmp_path / "next-staged"
     next_staged.mkdir()
@@ -142,6 +153,210 @@ def test_atomic_replace_cleanup_failure_is_committed_with_recoverable_backup(
     assert next_result.backup_path is None
     assert (output / "newer.txt").read_text() == "newer"
     assert not backup.exists()
+    assert not owner.exists()
+
+
+def test_atomic_replace_recovers_only_an_owned_backup_when_output_is_absent(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    original_rmtree = artifacts.shutil.rmtree
+
+    def preserve_backup(path, *args, **kwargs):
+        if Path(path).name == backup.name:
+            raise OSError("injected committed cleanup failure")
+        return original_rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(artifacts.shutil, "rmtree", preserve_backup)
+        result = atomic_replace_directory(staged, output, rebuild=True)
+    assert result.cleanup_pending is True
+    assert owner.is_file()
+
+    original_rmtree(output)
+    retry = tmp_path / "retry"
+    retry.mkdir()
+    (retry / "retry.txt").write_text("retry")
+
+    with pytest.raises(FileExistsError, match="recovered output"):
+        atomic_replace_directory(retry, output, rebuild=False)
+
+    assert (output / "old.txt").read_text() == "old"
+    assert (retry / "retry.txt").read_text() == "retry"
+    assert not backup.exists()
+    assert not owner.exists()
+
+
+@pytest.mark.parametrize("output_present", [False, True])
+def test_atomic_replace_refuses_unknown_backup_without_owner_sidecar(
+    tmp_path, output_present
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    staged.mkdir()
+    backup.mkdir()
+    (staged / "new.txt").write_text("new")
+    (backup / "unknown.txt").write_text("unknown")
+    if output_present:
+        output.mkdir()
+        (output / "old.txt").write_text("old")
+
+    with pytest.raises(RuntimeError, match="ownership sidecar"):
+        atomic_replace_directory(staged, output, rebuild=True)
+
+    assert (staged / "new.txt").read_text() == "new"
+    assert (backup / "unknown.txt").read_text() == "unknown"
+    if output_present:
+        assert (output / "old.txt").read_text() == "old"
+    else:
+        assert not output.exists()
+
+
+def test_atomic_replace_refuses_malformed_backup_owner_sidecar(tmp_path):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    backup.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    (backup / "unknown.txt").write_text("unknown")
+    owner.write_text("not-json\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="invalid backup ownership sidecar"):
+        atomic_replace_directory(staged, output, rebuild=True)
+
+    assert (output / "old.txt").read_text() == "old"
+    assert (backup / "unknown.txt").read_text() == "unknown"
+    assert owner.read_text(encoding="utf-8") == "not-json\n"
+
+
+def test_atomic_replace_refuses_orphan_backup_owner_sidecar(tmp_path):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    owner.write_text("{}\n", encoding="utf-8")
+
+    with pytest.raises(RuntimeError, match="sidecar exists without its backup"):
+        atomic_replace_directory(staged, output, rebuild=True)
+
+    assert (staged / "new.txt").read_text() == "new"
+    assert (output / "old.txt").read_text() == "old"
+    assert owner.read_text(encoding="utf-8") == "{}\n"
+
+
+def test_sidecar_creation_failure_preserves_evidence_until_backup_recovery(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    original_rename = artifacts.os.rename
+
+    def fail_sidecar_write(descriptor, payload):
+        raise OSError("injected sidecar write failure")
+
+    def fail_backup_recovery(source, target, *args, **kwargs):
+        if Path(source).name == backup.name and Path(target).name == output.name:
+            raise OSError("injected backup recovery failure")
+        return original_rename(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "_write_all", fail_sidecar_write)
+    monkeypatch.setattr(artifacts.os, "rename", fail_backup_recovery)
+
+    with pytest.raises(OSError, match="injected backup recovery failure"):
+        atomic_replace_directory(staged, output, rebuild=True)
+
+    assert not output.exists()
+    assert (backup / "old.txt").read_text() == "old"
+    assert owner.is_file()
+    assert (staged / "new.txt").read_text() == "new"
+
+
+def test_sidecar_creation_never_overwrites_a_raced_foreign_entry(
+    tmp_path, monkeypatch
+):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    original_open = artifacts.os.open
+    planted = False
+
+    def plant_before_owner_open(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal planted
+        if path == owner.name and not planted:
+            planted = True
+            owner.write_text("foreign\n", encoding="utf-8")
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(artifacts.os, "open", plant_before_owner_open)
+
+    with pytest.raises(FileExistsError):
+        atomic_replace_directory(staged, output, rebuild=True)
+
+    assert (output / "old.txt").read_text() == "old"
+    assert (staged / "new.txt").read_text() == "new"
+    assert not backup.exists()
+    assert owner.read_text(encoding="utf-8") == "foreign\n"
+
+
+def test_atomic_replace_refuses_backup_owner_inode_mismatch(tmp_path):
+    staged = tmp_path / "staged"
+    output = tmp_path / "output"
+    backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
+    staged.mkdir()
+    output.mkdir()
+    backup.mkdir()
+    (staged / "new.txt").write_text("new")
+    (output / "old.txt").write_text("old")
+    (backup / "unknown.txt").write_text("unknown")
+    backup_stat = backup.stat()
+    owner.write_text(
+        json.dumps(
+            {
+                "backup_dev": backup_stat.st_dev,
+                "backup_ino": backup_stat.st_ino + 1,
+                "backup_name": ".output.backup",
+                "output_name": "output",
+                "version": 1,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(RuntimeError, match="does not match backup inode"):
+        atomic_replace_directory(staged, output, rebuild=True)
+
+    assert (output / "old.txt").read_text() == "old"
+    assert (backup / "unknown.txt").read_text() == "unknown"
+    assert owner.is_file()
 
 
 def test_atomic_replace_never_follows_a_backup_symlink(tmp_path):
@@ -149,6 +364,7 @@ def test_atomic_replace_never_follows_a_backup_symlink(tmp_path):
     output = tmp_path / "output"
     outside = tmp_path / "outside"
     backup = tmp_path / ".output.backup"
+    owner = tmp_path / ".output.backup-owner.json"
     staged.mkdir()
     output.mkdir()
     outside.mkdir()
@@ -156,6 +372,21 @@ def test_atomic_replace_never_follows_a_backup_symlink(tmp_path):
     (output / "old.txt").write_text("old")
     (outside / "keep.txt").write_text("keep")
     backup.symlink_to(outside, target_is_directory=True)
+    outside_stat = outside.stat()
+    owner.write_text(
+        json.dumps(
+            {
+                "backup_dev": outside_stat.st_dev,
+                "backup_ino": outside_stat.st_ino,
+                "backup_name": ".output.backup",
+                "output_name": "output",
+                "version": 1,
+            },
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
     with pytest.raises(ValueError, match="backup must be a directory, not a link"):
         atomic_replace_directory(staged, output, rebuild=True)
@@ -163,6 +394,7 @@ def test_atomic_replace_never_follows_a_backup_symlink(tmp_path):
     assert (output / "old.txt").read_text() == "old"
     assert (outside / "keep.txt").read_text() == "keep"
     assert backup.is_symlink()
+    assert owner.is_file()
 
 
 def test_atomic_replace_directory_restores_output_when_install_rename_fails(

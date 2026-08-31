@@ -12,8 +12,9 @@ import math
 from numbers import Integral, Real
 import os
 from pathlib import Path
+import secrets
 import shutil
-import tempfile
+import stat
 from typing import Literal
 
 import numpy as np
@@ -23,6 +24,7 @@ from .artifacts import atomic_replace_directory_at
 
 SCHEMA_VERSION = "limbuse-evaluation-v1"
 NLL_EPSILON = 1e-15
+SEED_NULL_TOKEN = "__PIU_NULL_SEED__"
 PREDICTION_COLUMNS = (
     "chart_id",
     "split",
@@ -82,7 +84,12 @@ def _schema_column(
     domain: dict,
     *,
     nullable: bool = False,
+    null_token: str | None = None,
 ) -> dict:
+    if nullable and null_token is None:
+        raise ValueError(f"nullable schema column {name} requires a CSV null token")
+    if not nullable and null_token is not None:
+        raise ValueError(f"nonnullable schema column {name} cannot have a null token")
     return {
         "name": name,
         "logical_type": logical_type,
@@ -90,7 +97,7 @@ def _schema_column(
         "domain": domain,
         "csv": {
             "pandas_dtype": pandas_dtype,
-            "null_token": "" if nullable else None,
+            "null_token": null_token,
         },
     }
 
@@ -141,7 +148,14 @@ PREDICTION_SCHEMA = (
         "string",
         {"nonempty_trimmed": True, "absolute_path": False},
     ),
-    _schema_column("seed", "integer", "Int64", {"minimum": 0}, nullable=True),
+    _schema_column(
+        "seed",
+        "integer",
+        "Int64",
+        {"minimum": 0},
+        nullable=True,
+        null_token=SEED_NULL_TOKEN,
+    ),
     _schema_column(
         "runtime_seconds",
         "number",
@@ -830,6 +844,95 @@ def _pinned_child_path(parent_fd: int, name: str) -> Path:
     return Path("/proc/self/fd") / str(parent_fd) / name
 
 
+class _AmbiguousStagingError(RuntimeError):
+    """Raised when a staging entry can no longer be proven invocation-owned."""
+
+
+def _stage_identity(parent_fd: int, stage_name: str, stage_fd: int) -> tuple[int, int]:
+    pinned = os.fstat(stage_fd)
+    if not stat.S_ISDIR(pinned.st_mode):
+        raise _AmbiguousStagingError("pinned staging descriptor is not a directory")
+    try:
+        named = os.stat(stage_name, dir_fd=parent_fd, follow_symlinks=False)
+    except FileNotFoundError as error:
+        raise _AmbiguousStagingError(
+            "staging directory identity changed before installation"
+        ) from error
+    if (
+        not stat.S_ISDIR(named.st_mode)
+        or named.st_dev != pinned.st_dev
+        or named.st_ino != pinned.st_ino
+    ):
+        raise _AmbiguousStagingError(
+            "staging directory identity changed before installation"
+        )
+    return pinned.st_dev, pinned.st_ino
+
+
+def _create_staging_directory_at(parent_fd: int, output_name: str) -> tuple[str, int]:
+    for _ in range(100):
+        stage_name = f".{output_name}.staging-{secrets.token_hex(8)}"
+        try:
+            os.mkdir(stage_name, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            continue
+        try:
+            stage_fd = os.open(
+                stage_name,
+                _directory_open_flags(),
+                dir_fd=parent_fd,
+            )
+        except BaseException as error:
+            raise _AmbiguousStagingError(
+                "new staging directory could not be pinned; preserving its entry"
+            ) from error
+        try:
+            _stage_identity(parent_fd, stage_name, stage_fd)
+        except BaseException:
+            os.close(stage_fd)
+            raise
+        return stage_name, stage_fd
+    raise FileExistsError("could not allocate a unique evaluation staging directory")
+
+
+def _write_all_at(descriptor: int, payload: bytes) -> None:
+    remaining = memoryview(payload)
+    while remaining:
+        try:
+            written = os.write(descriptor, remaining)
+        except InterruptedError:
+            continue
+        if written == 0:
+            raise OSError("could not write evaluation staging payload")
+        remaining = remaining[written:]
+
+
+def _write_bytes_at(stage_fd: int, filename: str, payload: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_CLOEXEC"):
+        flags |= os.O_CLOEXEC
+    try:
+        descriptor = os.open(filename, flags, 0o600, dir_fd=stage_fd)
+    except OSError as error:
+        if error.errno in {errno.EEXIST, errno.ELOOP}:
+            raise _AmbiguousStagingError(
+                f"staging file entry already exists: {filename}"
+            ) from error
+        raise
+    try:
+        _write_all_at(descriptor, payload)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _cleanup_staging_at(parent_fd: int, stage_name: str, stage_fd: int) -> None:
+    _stage_identity(parent_fd, stage_name, stage_fd)
+    shutil.rmtree(stage_name, dir_fd=parent_fd)
+
+
 @contextmanager
 def _output_lock_at(parent_fd: int, output_name: str):
     lock_name = f".{output_name}.lock"
@@ -916,17 +1019,13 @@ def _json_bytes(value) -> bytes:
     ).encode("utf-8")
 
 
-def _csv_bytes(frame: pd.DataFrame) -> bytes:
+def _csv_bytes(frame: pd.DataFrame, *, na_rep: str = "") -> bytes:
     return frame.to_csv(
         index=False,
         lineterminator="\n",
         float_format="%.17g",
-        na_rep="",
+        na_rep=na_rep,
     ).encode("utf-8")
-
-
-def _write_bytes(path: Path, payload: bytes) -> None:
-    path.write_bytes(payload)
 
 
 def _sha256(payload: bytes) -> str:
@@ -981,7 +1080,7 @@ def write_evaluation(
     )
     slices = compute_slices(frame, n_calibration_bins=n_calibration_bins)
     supplied_metadata = _validated_metadata(metadata)
-    predictions_payload = _csv_bytes(frame)
+    predictions_payload = _csv_bytes(frame, na_rep=SEED_NULL_TOKEN)
     metrics_payload = _json_bytes(aggregate_metrics)
     slices_payload = _csv_bytes(slices)
     checksums = {
@@ -1031,32 +1130,31 @@ def write_evaluation(
                     raise FileExistsError(f"output already exists: {output_name}")
                 _read_owned_metadata(output)
 
-            staging = Path(
-                tempfile.mkdtemp(
-                    prefix=f".{output_name}.staging-",
-                    dir=str(_pinned_child_path(parent_fd, "")),
-                )
+            stage_name, stage_fd = _create_staging_directory_at(
+                parent_fd, output_name
             )
             try:
-                _write_bytes(staging / "predictions.csv", predictions_payload)
-                _write_bytes(staging / "metrics.json", metrics_payload)
-                _write_bytes(staging / "slices.csv", slices_payload)
-                _write_bytes(staging / "metadata.json", metadata_payload)
+                _write_bytes_at(stage_fd, "predictions.csv", predictions_payload)
+                _write_bytes_at(stage_fd, "metrics.json", metrics_payload)
+                _write_bytes_at(stage_fd, "slices.csv", slices_payload)
+                _write_bytes_at(stage_fd, "metadata.json", metadata_payload)
+                stage_identity = _stage_identity(
+                    parent_fd, stage_name, stage_fd
+                )
                 atomic_replace_directory_at(
                     parent_fd,
-                    staging.name,
+                    stage_name,
                     output_name,
                     rebuild=bool(rebuild),
+                    expected_staged_identity=stage_identity,
                 )
             except BaseException as error:
-                if staging.is_symlink() or (
-                    staging.exists() and not staging.is_dir()
-                ):
-                    raise RuntimeError(
-                        "owned staging path changed type during failed evaluation: "
-                        f"{staging.name}"
-                    ) from error
-                if staging.exists():
-                    shutil.rmtree(staging)
+                if not isinstance(error, _AmbiguousStagingError):
+                    try:
+                        _cleanup_staging_at(parent_fd, stage_name, stage_fd)
+                    except _AmbiguousStagingError:
+                        pass
                 raise
+            finally:
+                os.close(stage_fd)
     return artifact_metadata

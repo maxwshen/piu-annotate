@@ -113,6 +113,7 @@ def test_failed_rebuild_cleans_owned_staging_and_allows_retry(
     sentinel.write_text("old output", encoding="utf-8")
     staged = output.with_name(f"{output.name}.staging")
     backup = output.with_name(f".{output.name}.backup")
+    owner = output.with_name(f".{output.name}.backup-owner.json")
     original_rename = artifact_primitives.os.rename
 
     def fail_staged_install(source_name, target_name, *args, **kwargs):
@@ -131,6 +132,7 @@ def test_failed_rebuild_cleans_owned_staging_and_allows_retry(
     assert sentinel.read_text(encoding="utf-8") == "old output"
     assert not staged.exists()
     assert not backup.exists()
+    assert not owner.exists()
 
     build_canonical_dataset(config)
     assert not sentinel.exists()
@@ -148,6 +150,7 @@ def test_rebuild_commits_when_old_backup_cleanup_is_deferred(
     (output / "sentinel.txt").write_text("old output", encoding="utf-8")
     old = _files_below(output)
     backup = output.with_name(f".{output.name}.backup")
+    owner = output.with_name(f".{output.name}.backup-owner.json")
     original_rmtree = artifact_primitives.shutil.rmtree
     failed = False
 
@@ -166,9 +169,11 @@ def test_rebuild_commits_when_old_backup_cleanup_is_deferred(
 
     assert not (output / "sentinel.txt").exists()
     assert _files_below(backup) == old
+    assert owner.is_file()
 
     build_canonical_dataset(config)
     assert not backup.exists()
+    assert not owner.exists()
     assert len(load_manifest(output)) == 1
 
 
