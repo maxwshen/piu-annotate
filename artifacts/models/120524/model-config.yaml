@@ -1,6 +1,6 @@
 model: lightgbm
 model.name: 'lgbm-120524'
-model.dir: artifacts/models/120524/
+model.dir: /home/maxwshen/piu-annotate/artifacts/models/120524/
 
 model.arrows_to_limb-singles: singles-arrows_to_limb.txt
 model.arrowlimbs_to_limb-singles: singles-arrowlimbs_to_limb.txt
