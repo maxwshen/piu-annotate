@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import random
 import secrets
+import shutil
 import stat
 import time
 
@@ -44,6 +45,7 @@ EPOCH_TRANSACTION_SCHEMA_VERSION = "limbuse-transformer-epoch-transaction-v1"
 _EPOCH_TRANSACTION_NAME = ".epoch-transaction"
 _EPOCH_GARBAGE_PREFIX = ".epoch-transaction.garbage-"
 _EPOCH_ARTIFACTS = ("history.csv", "best.pt", "last.pt")
+_RMTREE_AVOIDS_SYMLINK_ATTACKS = bool(shutil.rmtree.avoids_symlink_attacks)
 
 
 @dataclass(frozen=True)
@@ -1328,6 +1330,8 @@ def _validate_optimizer_param_groups(
         raise ValueError("checkpoint optimizer parameter group count is incompatible")
 
     all_parameter_ids = []
+    parameter_by_id = {}
+    amsgrad_by_id = {}
     for group_index, (actual, expected) in enumerate(
         zip(actual_groups, expected_groups, strict=True)
     ):
@@ -1340,6 +1344,14 @@ def _validate_optimizer_param_groups(
                 "checkpoint optimizer parameter membership/order is incompatible"
             )
         all_parameter_ids.extend(expected["params"])
+        runtime_parameters = optimizer.param_groups[group_index]["params"]
+        if len(runtime_parameters) != len(expected["params"]):
+            raise ValueError("runtime optimizer parameter cardinality is incompatible")
+        for parameter_id, parameter in zip(
+            expected["params"], runtime_parameters, strict=True
+        ):
+            parameter_by_id[parameter_id] = parameter
+            amsgrad_by_id[parameter_id] = bool(expected["amsgrad"])
         for name, expected_value in expected.items():
             if name in {"params", "lr"}:
                 continue
@@ -1380,6 +1392,51 @@ def _validate_optimizer_param_groups(
         for parameter_id in optimizer_state["state"]
     ):
         raise ValueError("checkpoint optimizer state has unknown parameter membership")
+    for parameter_id, state_entry in optimizer_state["state"].items():
+        if not isinstance(state_entry, dict):
+            raise ValueError("checkpoint optimizer per-parameter state must be a dictionary")
+        if not state_entry:
+            # AdamW creates state lazily. Empty/absent entries represent a
+            # parameter that has not yet received a gradient/update (notably a
+            # transition head when every observed sequence has length one).
+            continue
+        expected_fields = {"step", "exp_avg", "exp_avg_sq"}
+        if amsgrad_by_id[parameter_id]:
+            expected_fields.add("max_exp_avg_sq")
+        if set(state_entry) != expected_fields:
+            raise ValueError(
+                "checkpoint optimizer per-parameter state schema is invalid"
+            )
+        step = state_entry["step"]
+        if (
+            not torch.is_tensor(step)
+            or step.device.type != "cpu"
+            or step.dtype != torch.float32
+            or step.numel() != 1
+            or not torch.isfinite(step).all()
+        ):
+            raise ValueError("checkpoint optimizer step state is invalid")
+        step_value = float(step.item())
+        if (
+            step_value <= 0
+            or step_value > payload["global_step"]
+            or not step_value.is_integer()
+        ):
+            raise ValueError("checkpoint optimizer step is incompatible with global_step")
+        parameter = parameter_by_id[parameter_id]
+        for name in expected_fields - {"step"}:
+            moment = state_entry[name]
+            if (
+                not torch.is_tensor(moment)
+                or moment.device.type != "cpu"
+                or moment.shape != parameter.shape
+                or moment.dtype != parameter.dtype
+                or not (moment.is_floating_point() or moment.is_complex())
+                or not torch.isfinite(moment).all()
+            ):
+                raise ValueError(
+                    f"checkpoint optimizer state {name} is incompatible"
+                )
 
     expected_scheduler_state = scheduler.state_dict()
     if not isinstance(scheduler_state, dict) or set(scheduler_state) != set(
@@ -1632,21 +1689,40 @@ def _sha256_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _remove_garbage_tree(path: Path) -> None:
-    """Remove a retired tree without ever following a symbolic link."""
+def _remove_garbage_tree(parent_descriptor: int, name: str) -> None:
+    """Descriptor-relatively remove one garbage entry without following links."""
 
+    if Path(name).name != name or not name.startswith(_EPOCH_GARBAGE_PREFIX):
+        raise RuntimeError("epoch garbage cleanup name is unsafe")
     try:
-        path_stat = path.lstat()
+        entry_stat = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
     except FileNotFoundError:
         return
-    if not stat.S_ISDIR(path_stat.st_mode) or stat.S_ISLNK(path_stat.st_mode):
-        path.unlink()
+    if not stat.S_ISDIR(entry_stat.st_mode) or stat.S_ISLNK(entry_stat.st_mode):
+        os.unlink(name, dir_fd=parent_descriptor)
         return
-    with os.scandir(path) as entries:
-        names = [entry.name for entry in entries]
-    for name in names:
-        _remove_garbage_tree(path / name)
-    path.rmdir()
+    if not _RMTREE_AVOIDS_SYMLINK_ATTACKS:
+        raise RuntimeError("this Python cannot safely remove epoch garbage")
+    try:
+        shutil.rmtree(name, dir_fd=parent_descriptor)
+    except FileNotFoundError:
+        return
+    except OSError:
+        # If the root was swapped after lstat, never retry by path traversal.
+        # Unlink a replacement symlink/non-directory itself; a replacement
+        # directory remains recognized garbage for a later safe retry.
+        try:
+            replacement = os.stat(
+                name, dir_fd=parent_descriptor, follow_symlinks=False
+            )
+        except FileNotFoundError:
+            return
+        if not stat.S_ISDIR(replacement.st_mode) or stat.S_ISLNK(
+            replacement.st_mode
+        ):
+            os.unlink(name, dir_fd=parent_descriptor)
+            return
+        raise
 
 
 def _rename_transaction_noreplace(
@@ -1686,8 +1762,8 @@ def _fsync_retired_transaction_parent(parent_descriptor: int) -> None:
     os.fsync(parent_descriptor)
 
 
-def _fsync_garbage_cleanup(output: Path) -> None:
-    _fsync_directory(output)
+def _fsync_garbage_cleanup(parent_descriptor: int) -> None:
+    os.fsync(parent_descriptor)
 
 
 def _retire_transaction_tree(output: Path, transaction: Path) -> Path:
@@ -1709,42 +1785,51 @@ def _retire_transaction_tree(output: Path, transaction: Path) -> Path:
             parent_descriptor, transaction.name, garbage_name
         )
         _fsync_retired_transaction_parent(parent_descriptor)
+        try:
+            _remove_garbage_tree(parent_descriptor, garbage_name)
+            _fsync_garbage_cleanup(parent_descriptor)
+        except (OSError, RuntimeError):
+            # The durable garbage name is explicitly ignorable. A later entry
+            # retries removal while training/resume uses the coherent set.
+            pass
     finally:
         os.close(parent_descriptor)
     garbage = output / garbage_name
-    try:
-        _remove_garbage_tree(garbage)
-        _fsync_garbage_cleanup(output)
-    except (OSError, RuntimeError):
-        # The durable garbage name is explicitly ignorable. A later entry will
-        # retry removal, while training/resume is free to use the coherent set.
-        pass
     return garbage
 
 
 def _cleanup_epoch_transaction_garbage(output: Path) -> None:
     """Best-effort cleanup of retired trees; garbage never blocks resume."""
 
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     try:
-        names = [
-            entry.name
-            for entry in os.scandir(output)
-            if entry.name.startswith(_EPOCH_GARBAGE_PREFIX)
-        ]
+        parent_descriptor = os.open(output, flags)
     except OSError:
         return
-    changed = False
-    for name in names:
-        try:
-            _remove_garbage_tree(output / name)
-            changed = True
-        except (OSError, RuntimeError):
-            continue
-    if changed:
-        try:
-            _fsync_garbage_cleanup(output)
-        except OSError:
-            pass
+    try:
+        names = [
+            name
+            for name in os.listdir(parent_descriptor)
+            if name.startswith(_EPOCH_GARBAGE_PREFIX)
+        ]
+        changed = False
+        for name in names:
+            try:
+                _remove_garbage_tree(parent_descriptor, name)
+                changed = True
+            except (OSError, RuntimeError):
+                continue
+        if changed:
+            try:
+                _fsync_garbage_cleanup(parent_descriptor)
+            except OSError:
+                pass
+    finally:
+        os.close(parent_descriptor)
 
 
 def _validated_transaction_journal(transaction: Path) -> dict:
@@ -2176,19 +2261,42 @@ def _validate_committed_artifact_set(
         key=lambda row: (row["validation_teacher_nll"], row["epoch"]),
     )["epoch"]
     best = _safe_torch_load(output / "best.pt")
-    _, best_config, best_stats = _validate_checkpoint_payload(
+    best_model_config, best_training_config, best_stats = _validate_checkpoint_payload(
         best, expected_mode, expected_dataset_checksum
     )
+    identity_fields = (
+        "model_config",
+        "mode",
+        "seed",
+        "dataset_checksum",
+        "normalization_stats",
+        "training_config",
+        "schedule_plan",
+        "schedule_plan_hash",
+        "total_updates",
+        "smoke_batches",
+        "model_parameter_count",
+        "versions",
+    )
+    requested_model_config = asdict(model.config)
+    if (
+        last["model_config"] != requested_model_config
+        or best["model_config"] != requested_model_config
+        or best_model_config != model.config
+        or any(best[field] != last[field] for field in identity_fields)
+        or best_training_config.to_dict() != last["training_config"]
+        or best_stats.to_dict() != last["normalization_stats"]
+    ):
+        raise ValueError("best/last run identity is inconsistent with the requested model")
     if (
         best["epoch"] != best_epoch
         or best["best_teacher_nll"] != last["best_teacher_nll"]
         or best["history"] != last["history"][:best_epoch]
-        or best["schedule_plan_hash"] != last["schedule_plan_hash"]
-        or best_config.to_dict() != last["training_config"]
-        or best_stats.to_dict() != last["normalization_stats"]
     ):
         raise ValueError("best.pt is inconsistent with the committed last checkpoint")
-    _validate_optimizer_scheduler_compatibility(model, best, best_config)
+    _validate_optimizer_scheduler_compatibility(
+        model, best, best_training_config
+    )
 
 
 def _commit_epoch_artifacts(
@@ -2361,6 +2469,7 @@ def train_model(
         if resume:
             if not output.is_dir():
                 raise FileNotFoundError(f"resume output root is not a directory: {output}")
+            _cleanup_epoch_transaction_garbage(output)
             if any(path.is_symlink() for path in output.rglob("*")):
                 raise ValueError(f"resume output must not contain symbolic links: {output}")
             _recover_epoch_transaction(output)

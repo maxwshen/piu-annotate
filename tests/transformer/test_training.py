@@ -1,7 +1,9 @@
 from dataclasses import asdict
 import fcntl
 import math
+import os
 from pathlib import Path
+import shutil
 
 import pytest
 import torch
@@ -757,6 +759,107 @@ def test_retired_garbage_symlinks_are_unlinked_without_following(
     assert protected.read_text() == "safe"
 
 
+@pytest.mark.parametrize("symlink_is_root", [False, True])
+def test_resume_cleans_garbage_symlinks_before_active_output_sweep(
+    tmp_path, monkeypatch, symlink_is_root
+):
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    output = tmp_path / ("resume-root-garbage" if symlink_is_root else "resume-child-garbage")
+    config = TrainingConfig(max_epochs=1, warmup_fraction=0)
+    train_model(
+        _tiny_model(91),
+        [_model_batch()],
+        [_model_batch()],
+        _stats(),
+        "dataset-garbage",
+        91,
+        output,
+        device="cpu",
+        config=config,
+    )
+    outside = tmp_path / f"foreign-{symlink_is_root}"
+    outside.mkdir()
+    protected = outside / "protected.txt"
+    protected.write_text("safe")
+    garbage = output / f"{training._EPOCH_GARBAGE_PREFIX}resume"
+    if symlink_is_root:
+        garbage.symlink_to(outside, target_is_directory=True)
+    else:
+        garbage.mkdir()
+        (garbage / "foreign-link").symlink_to(outside, target_is_directory=True)
+
+    result = train_model(
+        _tiny_model(91),
+        [],
+        [],
+        _stats(),
+        "dataset-garbage",
+        91,
+        output,
+        device="cpu",
+        config=config,
+        resume=True,
+    )
+
+    assert result["epochs_completed"] == 1
+    assert not garbage.exists()
+    assert protected.read_text() == "safe"
+
+
+def test_resume_survives_garbage_directory_swap_to_foreign_symlink(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    output = tmp_path / "resume-garbage-swap"
+    config = TrainingConfig(max_epochs=1, warmup_fraction=0)
+    train_model(
+        _tiny_model(92),
+        [_model_batch()],
+        [_model_batch()],
+        _stats(),
+        "dataset-garbage-swap",
+        92,
+        output,
+        device="cpu",
+        config=config,
+    )
+    outside = tmp_path / "foreign-swap"
+    outside.mkdir()
+    protected = outside / "protected.txt"
+    protected.write_text("safe")
+    garbage = output / f"{training._EPOCH_GARBAGE_PREFIX}swap"
+    garbage.mkdir()
+    original_rmtree = shutil.rmtree
+    swapped = False
+
+    def swap_then_remove(path, *args, dir_fd=None, **kwargs):
+        nonlocal swapped
+        if not swapped and path == garbage.name and dir_fd is not None:
+            swapped = True
+            os.rmdir(path, dir_fd=dir_fd)
+            os.symlink(outside, path, dir_fd=dir_fd, target_is_directory=True)
+        return original_rmtree(path, *args, dir_fd=dir_fd, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", swap_then_remove)
+    result = train_model(
+        _tiny_model(92),
+        [],
+        [],
+        _stats(),
+        "dataset-garbage-swap",
+        92,
+        output,
+        device="cpu",
+        config=config,
+        resume=True,
+    )
+
+    assert swapped
+    assert result["epochs_completed"] == 1
+    assert not garbage.exists()
+    assert protected.read_text() == "safe"
+
+
 def test_resume_recovers_interrupted_epoch_before_loading_last_checkpoint(
     tmp_path, monkeypatch
 ):
@@ -879,6 +982,69 @@ def test_resume_refuses_visible_history_outside_the_committed_artifact_set(
             _stats(),
             "dataset-history",
             84,
+            output,
+            device="cpu",
+            config=config,
+            resume=True,
+        )
+
+
+@pytest.mark.parametrize(
+    "mutation,message",
+    [
+        ("semantic_model_config", "model config|identity"),
+        ("seed", "identity"),
+        ("dataset_checksum", "dataset checksum"),
+        ("normalization", "identity"),
+        ("training_config", "identity"),
+    ],
+)
+def test_resume_binds_best_and_last_run_identity(
+    tmp_path, monkeypatch, mutation, message
+):
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    output = tmp_path / f"identity-{mutation}"
+    model_config = LimbTransformerConfig(
+        "singles", d_model=16, n_heads=4, n_layers=1, ff_dim=32, dropout=0
+    )
+    config = TrainingConfig(max_epochs=1, warmup_fraction=0)
+    train_model(
+        LimbTransformer(model_config),
+        [_model_batch()],
+        [_model_batch()],
+        _stats(),
+        "dataset-identity",
+        93,
+        output,
+        device="cpu",
+        config=config,
+    )
+    loaded, _, _ = load_checkpoint(
+        output / "best.pt", "singles", "dataset-identity"
+    )
+    assert loaded.config == model_config
+
+    best = torch.load(output / "best.pt", map_location="cpu", weights_only=True)
+    if mutation == "semantic_model_config":
+        best["model_config"]["n_heads"] = 8
+    elif mutation == "seed":
+        best["seed"] += 1
+    elif mutation == "dataset_checksum":
+        best["dataset_checksum"] = "different-dataset"
+    elif mutation == "normalization":
+        best["normalization_stats"]["mean"][0] = 9.0
+    else:
+        best["training_config"]["weight_decay"] = 0.2
+    torch.save(best, output / "best.pt")
+
+    with pytest.raises(ValueError, match=message):
+        train_model(
+            LimbTransformer(model_config),
+            [],
+            [],
+            _stats(),
+            "dataset-identity",
+            93,
             output,
             device="cpu",
             config=config,
@@ -1234,6 +1400,9 @@ def valid_trained_checkpoint(tmp_path, monkeypatch):
         ("optimizer_group_count", "group count"),
         ("optimizer_initial_lr", "initial_lr"),
         ("optimizer_maximize", "maximize"),
+        ("optimizer_state_missing", "state.*schema"),
+        ("optimizer_state_extra", "state.*schema"),
+        ("optimizer_wrong_step", "step"),
         ("scheduler_last_lr", "scheduler.*learning rate|_last_lr"),
         ("scheduler_base_lr", "base.*learning|base_lrs"),
     ],
@@ -1286,6 +1455,15 @@ def test_checkpoint_tamper_matrix_is_rejected(
         payload["optimizer_state"]["param_groups"][0]["initial_lr"] = 1e-4
     elif mutation == "optimizer_maximize":
         payload["optimizer_state"]["param_groups"][0]["maximize"] = True
+    elif mutation == "optimizer_state_missing":
+        first = next(iter(payload["optimizer_state"]["state"].values()))
+        first.pop("exp_avg")
+    elif mutation == "optimizer_state_extra":
+        first = next(iter(payload["optimizer_state"]["state"].values()))
+        first["unexpected"] = torch.tensor(0.0)
+    elif mutation == "optimizer_wrong_step":
+        first = next(iter(payload["optimizer_state"]["state"].values()))
+        first["step"] = torch.tensor(float(payload["global_step"] + 1))
     elif mutation == "scheduler_last_lr":
         payload["scheduler_state"]["_last_lr"] = [1e-4]
     else:
@@ -1295,6 +1473,64 @@ def test_checkpoint_tamper_matrix_is_rejected(
 
     with pytest.raises(ValueError, match=message):
         load_checkpoint(path, "singles", "dataset-valid")
+
+
+def test_transition_head_without_gradients_has_no_adam_state_and_resumes(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(training, "_repository_root", lambda: tmp_path.resolve())
+    config = TrainingConfig(max_epochs=2, patience=2, warmup_fraction=0)
+    output = tmp_path / "transition-no-gradient"
+    batch = _model_batch((0,))
+    original_train_epoch = training.train_epoch
+    calls = 0
+
+    def interrupt_second_epoch(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("simulated epoch boundary interruption")
+        return original_train_epoch(*args, **kwargs)
+
+    monkeypatch.setattr(training, "train_epoch", interrupt_second_epoch)
+    with pytest.raises(RuntimeError, match="boundary interruption"):
+        train_model(
+            _tiny_model(94),
+            [batch],
+            [batch],
+            _stats(),
+            "dataset-no-transition-gradient",
+            94,
+            output,
+            device="cpu",
+            config=config,
+        )
+    monkeypatch.setattr(training, "train_epoch", original_train_epoch)
+
+    last = torch.load(output / "last.pt", map_location="cpu", weights_only=True)
+    parameter_names = [name for name, _ in _tiny_model(94).named_parameters()]
+    transition_ids = {
+        index
+        for index, name in enumerate(parameter_names)
+        if name.startswith("transition_head")
+    }
+    assert transition_ids
+    assert transition_ids.isdisjoint(last["optimizer_state"]["state"])
+
+    result = train_model(
+        _tiny_model(94),
+        [batch],
+        [batch],
+        _stats(),
+        "dataset-no-transition-gradient",
+        94,
+        output,
+        device="cpu",
+        config=config,
+        resume=True,
+    )
+    assert result["epochs_completed"] == 2
+    assert result["global_step"] == 2
 
 
 @pytest.mark.parametrize(
