@@ -121,7 +121,7 @@ class ChartStruct:
         dfs = pc_df.df[['Beat', 'Time', 'Line', 'Line with active holds']].copy()
         dfs['Limb annotation'] = pc_df.get_limb_annotations()
         return ChartStruct(dfs)
-    
+
     @staticmethod
     def from_stepchart_ssc(stepchart_ssc: StepchartSSC):
         df, holdticks, message = stepchart_ssc_to_chartstruct(stepchart_ssc)
@@ -192,9 +192,11 @@ class ChartStruct:
         else:
             # attempt to get level from filename
             basename = os.path.basename(self.source_file)
-            maybe_level = basename.split('_')[-2]
-            for prefix in ['S', 'HD', 'D']:
-                maybe_level = maybe_level.replace(prefix, '')
+            maybe_level = basename.split('_')[-2].casefold()
+            for prefix in ('hd', 's', 'd'):
+                if maybe_level.startswith(prefix):
+                    maybe_level = maybe_level.removeprefix(prefix)
+                    break
             level_str = int(maybe_level)
         try:
             return int(level_str)
@@ -688,5 +690,3 @@ class ChartStruct:
 
                     n_active_symbols_seen += 1
         return arrow_arts, hold_arts
-
-    

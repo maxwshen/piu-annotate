@@ -98,6 +98,24 @@ def _canonical_chart(dataset_root, chart_id):
     return ChartStruct.from_file(str(dataset_root / row.canonical_path))
 
 
+def test_chart_level_fallback_accepts_lowercase_canonical_filename(tmp_path):
+    path = tmp_path / "hash_xeroize_fe_s21_arcade.csv"
+    lines = ["`10000", "`01000"]
+    pd.DataFrame(
+        {
+            "Time": [1.0, 2.0],
+            "Beat": [1.0, 2.0],
+            "Line": lines,
+            "Line with active holds": lines,
+            "Comment": ["", ""],
+            "Limb annotation": ["l", "r"],
+            "Metadata": [json.dumps({"TITLE": "Xeroize", "ARTIST": "FE"}), ""],
+        }
+    ).to_csv(path, index=False)
+
+    assert ChartStruct.from_file(str(path)).get_chart_level() == 21
+
+
 def test_arrowlimb_split_filters_unknown_target_but_keeps_unknown_context(
     built_dataset,
 ):
