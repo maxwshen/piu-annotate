@@ -20,6 +20,7 @@ from .dataset import (
     chartstruct_to_sequence,
     collate_sequences,
 )
+from .model import LimbTransformer
 
 
 _MIN_LEGACY_PIPELINE_ARROWS = 5
@@ -235,15 +236,17 @@ def _model_device_and_dtype(model: torch.nn.Module) -> tuple[torch.device, torch
 
 def predict_with_transformer(
     cs: ChartStruct,
-    model: torch.nn.Module,
+    model: LimbTransformer,
     normalization: NormalizationStats,
     verbose: bool = False,
 ):
     """Predict through the unchanged reasoner/tactic pipeline using a transformer."""
     if not isinstance(cs, ChartStruct):
         raise TypeError("cs must be a ChartStruct")
-    if not isinstance(model, torch.nn.Module):
-        raise TypeError("model must be a torch.nn.Module")
+    if not isinstance(model, LimbTransformer):
+        raise TypeError("model must be a LimbTransformer")
+    if not isinstance(normalization, NormalizationStats):
+        raise TypeError("normalization must be a NormalizationStats")
     chart_mode = cs.singles_or_doubles()
     model_mode = getattr(getattr(model, "config", None), "mode", None)
     if model_mode not in {"singles", "doubles"}:

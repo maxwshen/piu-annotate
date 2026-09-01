@@ -8,6 +8,7 @@ import pytest
 import torch
 
 import piu_annotate.ml.predictor as predictor_module
+import piu_annotate.transformer.adapter as adapter_module
 from piu_annotate.formats.chart import ChartStruct
 from piu_annotate.ml.featurizers import ChartStructFeaturizer
 from piu_annotate.ml.models import LGBModel
@@ -330,6 +331,24 @@ class _FixedHeadModel:
         return self.teacher_logits
 
 
+class _GenericSplitModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.config = SimpleNamespace(mode="singles")
+        self.weight = torch.nn.Parameter(torch.ones(1))
+        self.encode_calls = 0
+
+    def encode_chart(self, batch):
+        self.encode_calls += 1
+        raise AssertionError("generic model encoder must not run")
+
+    def heads_from_hidden(self, hidden, label_context, padding_mask):
+        raise AssertionError("generic model heads must not run")
+
+    def teacher_logits_from_hidden(self, hidden, label_context, padding_mask):
+        raise AssertionError("generic model teacher head must not run")
+
+
 def test_transformer_tactician_matches_legacy_prediction_and_log_probability_contracts(
     tmp_path,
 ):
@@ -526,6 +545,98 @@ def test_predict_with_transformer_rejects_chart_model_mode_mismatch_without_stat
         predict_with_transformer(cs, model, _normalization())
 
     assert model.training
+
+
+def test_predict_with_transformer_rejects_generic_module_before_chart_extraction(
+    tmp_path, monkeypatch
+):
+    cs = ChartStruct.from_file(str(_write_linear_chart(tmp_path, 6)))
+    model = _GenericSplitModel()
+    extraction_calls = []
+
+    def unexpected_extraction(*args, **kwargs):
+        extraction_calls.append((args, kwargs))
+        raise AssertionError("chart extraction must not run")
+
+    monkeypatch.setattr(
+        adapter_module, "chartstruct_to_sequence", unexpected_extraction
+    )
+
+    with pytest.raises(TypeError, match="model must be a LimbTransformer"):
+        predict_with_transformer(cs, model, _normalization())
+
+    assert extraction_calls == []
+    assert model.encode_calls == 0
+
+
+@pytest.mark.parametrize(
+    "normalization",
+    [
+        None,
+        {"mean": [0.0] * 4, "std": [1.0] * 4},
+        object(),
+    ],
+)
+def test_predict_with_transformer_rejects_invalid_normalization_type_before_work(
+    tmp_path, monkeypatch, normalization
+):
+    cs = ChartStruct.from_file(str(_write_linear_chart(tmp_path, 6)))
+    model = LimbTransformer(
+        LimbTransformerConfig(
+            "singles", d_model=16, n_heads=4, n_layers=1, ff_dim=32, dropout=0
+        )
+    )
+    extraction_calls = []
+    encoder_calls = []
+    handle = model.chart_encoder.register_forward_hook(
+        lambda module, inputs, output: encoder_calls.append(1)
+    )
+
+    def unexpected_extraction(*args, **kwargs):
+        extraction_calls.append((args, kwargs))
+        raise AssertionError("chart extraction must not run")
+
+    monkeypatch.setattr(
+        adapter_module, "chartstruct_to_sequence", unexpected_extraction
+    )
+
+    try:
+        with pytest.raises(
+            TypeError, match="normalization must be a NormalizationStats"
+        ):
+            predict_with_transformer(cs, model, normalization)
+    finally:
+        handle.remove()
+
+    assert extraction_calls == []
+    assert encoder_calls == []
+
+
+def test_predict_with_transformer_retains_collation_validation_for_typed_stats(
+    tmp_path,
+):
+    cs = ChartStruct.from_file(str(_write_linear_chart(tmp_path, 6)))
+    model = LimbTransformer(
+        LimbTransformerConfig(
+            "singles", d_model=16, n_heads=4, n_layers=1, ff_dim=32, dropout=0
+        )
+    )
+    encoder_calls = []
+    handle = model.chart_encoder.register_forward_hook(
+        lambda module, inputs, output: encoder_calls.append(1)
+    )
+
+    try:
+        with pytest.raises(
+            ValueError, match="normalization statistics must be finite positive"
+        ):
+            predict_with_transformer(
+                cs, model, NormalizationStats((0.0,), (1.0,))
+            )
+    finally:
+        handle.remove()
+
+    assert encoder_calls == []
 
 
 def test_predict_with_transformer_rejects_short_chart_before_legacy_beam_search(
