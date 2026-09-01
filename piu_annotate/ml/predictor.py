@@ -18,6 +18,18 @@ def predict(
     reasoner = PatternReasoner(cs, verbose = verbose)
     tactics = Tactician(cs, fcs, model_suite, verbose = verbose)
 
+    return run_prediction_pipeline(cs, fcs, reasoner, tactics, verbose = verbose)
+
+
+def run_prediction_pipeline(
+    cs: ChartStruct,
+    fcs,
+    reasoner,
+    tactics,
+    verbose: bool = False,
+):
+    """Run the existing reasoner, search, and correction stages."""
+
     """
         1. Use PatternReasoner
     """

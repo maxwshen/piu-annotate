@@ -1066,16 +1066,31 @@ def chart_to_sequence(chart_id, csv_path) -> ArrowSequence:
         chart = ChartStruct.from_file(str(path))
     except Exception as error:
         raise ValueError(f"could not load chart {chart_id} from {path}: {error}") from error
+    return _chartstruct_to_sequence(chart_id, chart, source_path=path)
+
+
+def chartstruct_to_sequence(chart_id, chart: ChartStruct) -> ArrowSequence:
+    """Extract the canonical sequence directly from an in-memory chart."""
+    if not isinstance(chart, ChartStruct):
+        raise TypeError("chart must be a ChartStruct")
+    return _chartstruct_to_sequence(chart_id, chart)
+
+
+def _chartstruct_to_sequence(
+    chart_id, chart: ChartStruct, *, source_path: Path | None = None
+) -> ArrowSequence:
+    path_suffix = f": {source_path}" if source_path is not None else ""
     prediction_coordinates = chart.get_prediction_coordinates()
     if not prediction_coordinates:
         raise ValueError(
-            f"chart {chart_id} has no downpress prediction coordinates: {path}"
+            f"chart {chart_id} has no downpress prediction coordinates{path_suffix}"
         )
 
     try:
         featurizer = ChartStructFeaturizer(chart)
     except Exception as error:
-        raise ValueError(f"could not featurize chart {chart_id} from {path}: {error}") from error
+        source = f" from {source_path}" if source_path is not None else ""
+        raise ValueError(f"could not featurize chart {chart_id}{source}: {error}") from error
     points = featurizer.arrowdatapoints_without_3
     coordinates = featurizer.pred_coords
     if len(points) != len(coordinates):
@@ -1460,6 +1475,7 @@ __all__ = [
     "assign_group_splits",
     "build_canonical_dataset",
     "chart_to_sequence",
+    "chartstruct_to_sequence",
     "collate_sequences",
     "dataset_checksum",
     "precomputed_dataset_checksum",

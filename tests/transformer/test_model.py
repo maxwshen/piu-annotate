@@ -434,6 +434,33 @@ def test_single_token_teacher_fallback_is_finite_and_backpropagates_on_cpu():
     assert model.label_context.sentinel_value.grad.abs().sum() > 0
 
 
+def test_public_encoded_hidden_head_split_is_forward_identical_and_leak_free():
+    torch.manual_seed(33)
+    model = LimbTransformer(_tiny_config()).eval()
+    batch = _batch(lengths=(3,))
+    labels = batch["labels"].clone()
+    changed = labels.clone()
+    changed[0, 1] = 1 - changed[0, 1]
+
+    with torch.no_grad():
+        expected = model(batch, labels)
+        hidden = model.encode_chart(batch)
+        actual = model.heads_from_hidden(
+            hidden, labels, batch["padding_mask"]
+        )
+        changed_teacher = model.teacher_logits_from_hidden(
+            hidden, changed, batch["padding_mask"]
+        )
+
+    _assert_output_close(actual, expected)
+    torch.testing.assert_close(
+        changed_teacher[0, 1], actual.teacher_logits[0, 1], rtol=0, atol=0
+    )
+    assert not torch.allclose(
+        changed_teacher[0, 0], actual.teacher_logits[0, 0]
+    )
+
+
 def test_eval_is_bitwise_deterministic_and_emits_no_transformer_warnings():
     torch.manual_seed(37)
     batch = _batch(lengths=(3, 2))

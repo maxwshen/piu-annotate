@@ -7,6 +7,7 @@ import pytest
 import torch
 
 import piu_annotate.transformer as transformer
+from piu_annotate.formats.chart import ChartStruct
 from piu_annotate.transformer.dataset import (
     ACTION_VOCAB_SIZE,
     LINE_STATE_VOCAB_SIZE,
@@ -16,6 +17,7 @@ from piu_annotate.transformer.dataset import (
     ManifestSequenceDataset,
     build_canonical_dataset,
     chart_to_sequence,
+    chartstruct_to_sequence,
     collate_sequences,
     fit_normalization,
     load_manifest,
@@ -24,8 +26,26 @@ from piu_annotate.transformer.dataset import (
 
 def test_sequence_api_is_available_from_transformer_package():
     assert transformer.chart_to_sequence is chart_to_sequence
+    assert transformer.chartstruct_to_sequence is chartstruct_to_sequence
     assert transformer.ManifestSequenceDataset is ManifestSequenceDataset
     assert transformer.LengthBucketBatchSampler is LengthBucketBatchSampler
+
+
+def test_in_memory_and_file_sequence_extraction_are_identical(write_chart):
+    path = write_chart("101824/parity_S10_ARCADE.csv", labels=("l", "?"))
+
+    from_file = chart_to_sequence("same-chart", path)
+    from_memory = chartstruct_to_sequence(
+        "same-chart", ChartStruct.from_file(str(path))
+    )
+
+    for name in ArrowSequence.__dataclass_fields__:
+        file_value = getattr(from_file, name)
+        memory_value = getattr(from_memory, name)
+        if isinstance(file_value, np.ndarray):
+            np.testing.assert_array_equal(memory_value, file_value)
+        else:
+            assert memory_value == file_value
 
 
 def _write_rows(path, *, time, beat, line, active, labels, level=10):

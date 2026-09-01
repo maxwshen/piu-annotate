@@ -9,6 +9,7 @@ from .artifacts import (
     mask_special_labels,
     source_revision_date,
 )
+from .adapter import TransformerTactician, predict_with_transformer
 from .baseline import LGBMSplit, build_lgbm_split, train_clean_suite
 from .dataset import (
     ACTION_VOCAB,
@@ -26,6 +27,7 @@ from .dataset import (
     assign_group_splits,
     build_canonical_dataset,
     chart_to_sequence,
+    chartstruct_to_sequence,
     collate_sequences,
     dataset_checksum,
     fit_normalization,
@@ -60,6 +62,8 @@ from .training import (
 )
 
 __all__ = [
+    "TransformerTactician",
+    "predict_with_transformer",
     "MaskedLabel",
     "annotation_hash",
     "atomic_replace_directory",
@@ -85,6 +89,7 @@ __all__ = [
     "assign_group_splits",
     "build_canonical_dataset",
     "chart_to_sequence",
+    "chartstruct_to_sequence",
     "collate_sequences",
     "dataset_checksum",
     "fit_normalization",

@@ -492,23 +492,45 @@ class LimbTransformer(nn.Module):
         ).unsqueeze(0)
         return self.chart_encoder(hidden, src_key_padding_mask=padding_mask)
 
+    def encode_chart(self, batch: Mapping[str, object]) -> torch.Tensor:
+        """Validate and encode label-free chart features exactly once."""
+        return self._encode_chart(self._validate_batch(batch))
+
+    def teacher_logits_from_hidden(
+        self,
+        hidden: torch.Tensor,
+        label_context: torch.Tensor,
+        padding_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        """Evaluate candidate label context without re-encoding the chart."""
+        teacher_hidden = self.label_context(hidden, label_context, padding_mask)
+        return self.teacher_head(teacher_hidden)
+
+    def heads_from_hidden(
+        self,
+        hidden: torch.Tensor,
+        label_context: torch.Tensor,
+        padding_mask: torch.Tensor,
+    ) -> LimbTransformerOutput:
+        """Evaluate all prediction heads from an already encoded chart."""
+        # Direct and transition branches are computed before labels are read.
+        direct_logits = self.direct_head(hidden)
+        adjacent = torch.cat((hidden[:, :-1], hidden[:, 1:]), dim=-1)
+        transition_logits = self.transition_head(adjacent)
+        teacher_logits = self.teacher_logits_from_hidden(
+            hidden, label_context, padding_mask
+        )
+        return LimbTransformerOutput(
+            teacher_logits=teacher_logits,
+            direct_logits=direct_logits,
+            transition_logits=transition_logits,
+        )
+
     def forward(
         self, batch: Mapping[str, object], label_context: torch.Tensor
     ) -> LimbTransformerOutput:
         tensors = self._validate_batch(batch)
         hidden = self._encode_chart(tensors)
-
-        # Direct and transition branches are computed before labels are read.
-        direct_logits = self.direct_head(hidden)
-        adjacent = torch.cat((hidden[:, :-1], hidden[:, 1:]), dim=-1)
-        transition_logits = self.transition_head(adjacent)
-
-        teacher_hidden = self.label_context(
+        return self.heads_from_hidden(
             hidden, label_context, tensors["padding_mask"]
-        )
-        teacher_logits = self.teacher_head(teacher_hidden)
-        return LimbTransformerOutput(
-            teacher_logits=teacher_logits,
-            direct_logits=direct_logits,
-            transition_logits=transition_logits,
         )
