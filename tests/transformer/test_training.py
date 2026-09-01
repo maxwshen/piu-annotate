@@ -499,11 +499,11 @@ def test_checkpoint_round_trip_preserves_config_stats_state_and_versions(tmp_pat
     path = tmp_path / "best.pt"
     model = _tiny_model()
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
-    scheduler = build_scheduler(optimizer, total_updates=3, warmup_fraction=0)
+    scheduler = build_scheduler(optimizer, total_updates=1, warmup_fraction=0)
     optimizer.step()
     scheduler.step()
     history = [
-        training._history_row(1, 1, 2e-4, _zero_metrics(0.5), _zero_metrics(0.25)),
+        training._history_row(1, 1, 0.0, _zero_metrics(0.5), _zero_metrics(0.25)),
     ]
     history[0]["train_updates"] = 1
 
@@ -656,14 +656,14 @@ def test_leftover_epoch_transaction_recovers_at_defined_commit_point(
     following = {name: f"new-{name}".encode() for name in names}
     output = tmp_path / ("committed" if committed else "prepared")
     transaction = _prepared_epoch_transaction(output, previous, following)
-    original_remove = training._remove_transaction_tree
+    original_retire = training._retire_transaction_tree
     original_rollback = training._rollback_epoch_transaction
     original_install = training._install_transaction_artifact
     if committed:
         monkeypatch.setattr(
             training,
-            "_remove_transaction_tree",
-            lambda path: (_ for _ in ()).throw(OSError("injected cleanup failure")),
+            "_retire_transaction_tree",
+            lambda *args: (_ for _ in ()).throw(OSError("injected cleanup failure")),
         )
         with pytest.raises(OSError, match="cleanup"):
             training._commit_prepared_epoch_transaction(output, transaction, 2)
@@ -682,7 +682,7 @@ def test_leftover_epoch_transaction_recovers_at_defined_commit_point(
         with pytest.raises(OSError, match="rollback"):
             training._commit_prepared_epoch_transaction(output, transaction, 2)
 
-    monkeypatch.setattr(training, "_remove_transaction_tree", original_remove)
+    monkeypatch.setattr(training, "_retire_transaction_tree", original_retire)
     monkeypatch.setattr(training, "_rollback_epoch_transaction", original_rollback)
     monkeypatch.setattr(training, "_install_transaction_artifact", original_install)
     training._recover_epoch_transaction(output)
@@ -690,6 +690,71 @@ def test_leftover_epoch_transaction_recovers_at_defined_commit_point(
     expected = following if committed else previous
     assert not transaction.exists()
     assert {name: (output / name).read_bytes() for name in names} == expected
+
+
+@pytest.mark.parametrize(
+    "cleanup_step",
+    ["rename", "retired_parent_fsync", "garbage_remove", "garbage_parent_fsync"],
+)
+def test_transaction_cleanup_is_crash_idempotent_at_every_step(
+    tmp_path, monkeypatch, cleanup_step
+):
+    names = training._EPOCH_ARTIFACTS
+    previous = {name: f"old-{name}".encode() for name in names}
+    following = {name: f"new-{name}".encode() for name in names}
+    output = tmp_path / cleanup_step
+    transaction = _prepared_epoch_transaction(output, previous, following)
+    hook_names = {
+        "rename": "_rename_transaction_noreplace",
+        "retired_parent_fsync": "_fsync_retired_transaction_parent",
+        "garbage_remove": "_remove_garbage_tree",
+        "garbage_parent_fsync": "_fsync_garbage_cleanup",
+    }
+    hook_name = hook_names[cleanup_step]
+    original = getattr(training, hook_name)
+    monkeypatch.setattr(
+        training,
+        hook_name,
+        lambda *args: (_ for _ in ()).throw(OSError(f"crash at {cleanup_step}")),
+    )
+
+    if cleanup_step in {"rename", "retired_parent_fsync"}:
+        with pytest.raises(OSError, match="crash"):
+            training._commit_prepared_epoch_transaction(output, transaction, 2)
+    else:
+        training._commit_prepared_epoch_transaction(output, transaction, 2)
+    monkeypatch.setattr(training, hook_name, original)
+
+    training._recover_epoch_transaction(output)
+    training._recover_epoch_transaction(output)
+
+    assert not transaction.exists()
+    assert not list(output.glob(f"{training._EPOCH_GARBAGE_PREFIX}*"))
+    assert {name: (output / name).read_bytes() for name in names} == following
+
+
+@pytest.mark.parametrize("symlink_is_root", [False, True])
+def test_retired_garbage_symlinks_are_unlinked_without_following(
+    tmp_path, symlink_is_root
+):
+    output = tmp_path / ("root-link" if symlink_is_root else "child-link")
+    output.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    protected = outside / "protected.txt"
+    protected.write_text("safe")
+    garbage = output / f"{training._EPOCH_GARBAGE_PREFIX}leftover"
+    if symlink_is_root:
+        garbage.symlink_to(outside, target_is_directory=True)
+    else:
+        garbage.mkdir()
+        (garbage / "outside-link").symlink_to(outside, target_is_directory=True)
+
+    training._recover_epoch_transaction(output)
+    training._recover_epoch_transaction(output)
+
+    assert not garbage.exists()
+    assert protected.read_text() == "safe"
 
 
 def test_resume_recovers_interrupted_epoch_before_loading_last_checkpoint(
@@ -1160,6 +1225,17 @@ def valid_trained_checkpoint(tmp_path, monkeypatch):
         ("version", "versions"),
         ("negative_seed", "seed"),
         ("optimizer_shape", "optimizer"),
+        ("optimizer_lr", "optimizer.*lr|learning rate"),
+        ("optimizer_weight_decay", "weight_decay"),
+        ("optimizer_betas", "betas"),
+        ("optimizer_eps", "eps"),
+        ("optimizer_params", "parameter membership|params"),
+        ("optimizer_params_missing", "parameter membership|params"),
+        ("optimizer_group_count", "group count"),
+        ("optimizer_initial_lr", "initial_lr"),
+        ("optimizer_maximize", "maximize"),
+        ("scheduler_last_lr", "scheduler.*learning rate|_last_lr"),
+        ("scheduler_base_lr", "base.*learning|base_lrs"),
     ],
 )
 def test_checkpoint_tamper_matrix_is_rejected(
@@ -1185,11 +1261,75 @@ def test_checkpoint_tamper_matrix_is_rejected(
         payload["versions"].pop("numpy")
     elif mutation == "negative_seed":
         payload["seed"] = -1
-    else:
+    elif mutation == "optimizer_shape":
         optimizer_state = payload["optimizer_state"]["state"]
         first = next(iter(optimizer_state.values()))
         first["exp_avg"] = first["exp_avg"].reshape(-1)[:1]
+    elif mutation == "optimizer_lr":
+        payload["optimizer_state"]["param_groups"][0]["lr"] = 1e-4
+    elif mutation == "optimizer_weight_decay":
+        payload["optimizer_state"]["param_groups"][0]["weight_decay"] = 0.2
+    elif mutation == "optimizer_betas":
+        payload["optimizer_state"]["param_groups"][0]["betas"] = (0.8, 0.999)
+    elif mutation == "optimizer_eps":
+        payload["optimizer_state"]["param_groups"][0]["eps"] = 1e-5
+    elif mutation == "optimizer_params":
+        group = payload["optimizer_state"]["param_groups"][0]
+        group["params"] = list(reversed(group["params"]))
+    elif mutation == "optimizer_params_missing":
+        payload["optimizer_state"]["param_groups"][0]["params"].pop()
+    elif mutation == "optimizer_group_count":
+        payload["optimizer_state"]["param_groups"].append(
+            dict(payload["optimizer_state"]["param_groups"][0])
+        )
+    elif mutation == "optimizer_initial_lr":
+        payload["optimizer_state"]["param_groups"][0]["initial_lr"] = 1e-4
+    elif mutation == "optimizer_maximize":
+        payload["optimizer_state"]["param_groups"][0]["maximize"] = True
+    elif mutation == "scheduler_last_lr":
+        payload["scheduler_state"]["_last_lr"] = [1e-4]
+    else:
+        payload["scheduler_state"]["base_lrs"] = [1e-4]
     path = tmp_path / f"tampered-{mutation}.pt"
+    torch.save(payload, path)
+
+    with pytest.raises(ValueError, match=message):
+        load_checkpoint(path, "singles", "dataset-valid")
+
+
+@pytest.mark.parametrize(
+    "mutation,message",
+    [
+        ("parameter_nan", "nonfinite"),
+        ("parameter_inf", "nonfinite"),
+        ("floating_buffer_inf", "nonfinite"),
+        ("wrong_dtype", "dtype"),
+        ("missing_key", "keys"),
+        ("extra_key", "keys"),
+    ],
+)
+def test_checkpoint_rejects_nonfinite_or_wrong_dtype_model_state(
+    tmp_path, valid_trained_checkpoint, mutation, message
+):
+    payload = valid_trained_checkpoint
+    first_name = next(iter(payload["model_state"]))
+    if mutation == "parameter_nan":
+        payload["model_state"][first_name].reshape(-1)[0] = float("nan")
+    elif mutation == "parameter_inf":
+        payload["model_state"][first_name].reshape(-1)[0] = float("inf")
+    elif mutation == "floating_buffer_inf":
+        payload["model_state"]["synthetic_floating_buffer"] = torch.tensor(
+            float("inf")
+        )
+    elif mutation == "wrong_dtype":
+        payload["model_state"][first_name] = payload["model_state"][first_name].to(
+            torch.float64
+        )
+    elif mutation == "missing_key":
+        payload["model_state"].pop(first_name)
+    else:
+        payload["model_state"]["synthetic_integer_buffer"] = torch.tensor(1)
+    path = tmp_path / f"tampered-state-{mutation}.pt"
     torch.save(payload, path)
 
     with pytest.raises(ValueError, match=message):
@@ -1239,6 +1379,7 @@ def test_cuda_a100_bfloat16_train_eval_update_checkpoint_reload(tmp_path):
         51,
         optimizer=optimizer,
         scheduler=scheduler,
+        training_config=TrainingConfig(learning_rate=1e-3),
         epoch=1,
         global_step=1,
         best_teacher_nll=evaluated.teacher_nll,

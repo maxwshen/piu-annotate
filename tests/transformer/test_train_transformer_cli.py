@@ -1,5 +1,6 @@
 import json
 import builtins
+import hashlib
 import os
 from pathlib import Path
 
@@ -108,6 +109,68 @@ def test_training_identity_and_selected_manifest_never_access_test_chart_files(
     dataset = ManifestSequenceDataset(tiny_canonical_dataset, "train", "singles")
     stats = fit_normalization([dataset[index] for index in range(len(dataset))])
     assert len(stats.mean) == 4
+
+
+def _refresh_manifest_checksum(dataset_root: Path) -> None:
+    manifest = dataset_root / "manifest.csv"
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    checksum_path = dataset_root / "checksums.sha256"
+    lines = checksum_path.read_text().splitlines()
+    matches = [index for index, line in enumerate(lines) if line.endswith("  manifest.csv")]
+    assert len(matches) == 1
+    lines[matches[0]] = f"{digest}  manifest.csv"
+    checksum_path.write_text("\n".join(lines) + "\n")
+
+
+def test_training_metadata_rejects_manifest_bytes_not_bound_by_checksum(
+    tiny_canonical_dataset,
+):
+    manifest_path = tiny_canonical_dataset / "manifest.csv"
+    manifest_path.write_bytes(manifest_path.read_bytes() + b"\n")
+
+    with pytest.raises(ValueError, match="manifest.csv checksum"):
+        precomputed_dataset_checksum(tiny_canonical_dataset)
+    with pytest.raises(ValueError, match="manifest.csv checksum"):
+        load_manifest_split(tiny_canonical_dataset, "train", "singles")
+
+
+def test_malicious_train_row_pointing_to_test_is_rejected_before_test_access(
+    tiny_canonical_dataset, forbid_test_chart_access
+):
+    _, original_identity = forbid_test_chart_access
+    manifest_path = tiny_canonical_dataset / "manifest.csv"
+    manifest = pd.read_csv(manifest_path, keep_default_na=False)
+    train_index = manifest.query("split == 'train' and mode == 'singles'").index[0]
+    test_path = manifest.query("split == 'test' and mode == 'singles'").iloc[0][
+        "canonical_path"
+    ]
+    manifest.loc[train_index, "canonical_path"] = test_path
+    manifest.to_csv(manifest_path, index=False, lineterminator="\n")
+    _refresh_manifest_checksum(tiny_canonical_dataset)
+
+    assert precomputed_dataset_checksum(tiny_canonical_dataset) != original_identity
+    with pytest.raises(ValueError, match="charts/train/singles"):
+        load_manifest_split(tiny_canonical_dataset, "train", "singles")
+
+
+def test_train_chart_symlink_to_test_is_rejected_without_touching_target(
+    tiny_canonical_dataset, forbid_test_chart_access
+):
+    manifest = pd.read_csv(
+        tiny_canonical_dataset / "manifest.csv", keep_default_na=False
+    )
+    train_relative = manifest.query("split == 'train' and mode == 'singles'").iloc[0][
+        "canonical_path"
+    ]
+    test_relative = manifest.query("split == 'test' and mode == 'singles'").iloc[0][
+        "canonical_path"
+    ]
+    train_path = tiny_canonical_dataset / train_relative
+    train_path.unlink()
+    train_path.symlink_to(tiny_canonical_dataset / test_relative)
+
+    with pytest.raises(ValueError, match="symbolic link"):
+        load_manifest_split(tiny_canonical_dataset, "train", "singles")
 
 
 def test_cli_help_lists_only_the_training_surface(capsys):

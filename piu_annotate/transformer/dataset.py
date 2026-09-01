@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import errno
 import fcntl
 import hashlib
+import io
 import json
 import math
 import os
@@ -15,6 +16,7 @@ import random
 import re
 import shutil
 import subprocess
+import stat
 import unicodedata
 
 import numpy as np
@@ -505,20 +507,33 @@ def dataset_checksum(dataset_root) -> str:
     return hashlib.sha256(stored).hexdigest()
 
 
-def precomputed_dataset_checksum(dataset_root) -> str:
-    """Return the canonical identity without opening authoritative payloads.
+def _read_regular_nofollow(path: Path, description: str) -> bytes:
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        descriptor = os.open(path, flags)
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"{description} is missing: {path}") from error
+    except OSError as error:
+        raise ValueError(f"{description} must be a regular non-symlink file: {path}") from error
+    try:
+        file_stat = os.fstat(descriptor)
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise ValueError(f"{description} must be a regular file: {path}")
+        with os.fdopen(descriptor, "rb") as input_file:
+            descriptor = -1
+            return input_file.read()
+    finally:
+        if descriptor >= 0:
+            os.close(descriptor)
 
-    Training uses the already-built ``checksums.sha256`` bytes as the immutable
-    dataset identity.  This validates only the manifest syntax and never stats,
-    opens, or rehashes any chart named by it.  The full ``dataset_checksum``
-    verifier remains available to dataset build/audit workflows.
-    """
 
-    root = Path(dataset_root)
+def _precomputed_checksum_records(root: Path) -> tuple[bytes, dict[str, str]]:
     checksum_path = root / "checksums.sha256"
-    if not checksum_path.is_file():
-        raise FileNotFoundError(f"dataset checksum manifest is missing: {checksum_path}")
-    stored = checksum_path.read_bytes()
+    stored = _read_regular_nofollow(
+        checksum_path, "dataset checksum manifest"
+    )
     try:
         text = stored.decode("utf-8")
     except UnicodeDecodeError as error:
@@ -529,6 +544,7 @@ def precomputed_dataset_checksum(dataset_root) -> str:
     if not lines:
         raise ValueError(f"dataset checksum manifest is empty: {checksum_path}")
     paths = []
+    records = {}
     for line_number, line in enumerate(lines, start=1):
         match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
         if match is None:
@@ -540,18 +556,51 @@ def precomputed_dataset_checksum(dataset_root) -> str:
             raise ValueError(
                 f"unsafe dataset checksum path on line {line_number}: {match.group(2)}"
             )
-        paths.append(relative.as_posix())
+        normalized = relative.as_posix()
+        paths.append(normalized)
+        records[normalized] = match.group(1)
     if paths != sorted(paths) or len(paths) != len(set(paths)):
         raise ValueError("dataset checksum manifest paths must be unique and sorted")
-    return hashlib.sha256(stored).hexdigest()
+    return stored, records
 
 
-def _parse_manifest(dataset_root) -> tuple[Path, pd.DataFrame]:
+def _verified_manifest_bytes(root: Path) -> tuple[bytes, bytes]:
+    checksum_bytes, records = _precomputed_checksum_records(root)
+    expected = records.get("manifest.csv")
+    if expected is None:
+        raise ValueError("dataset checksum manifest has no exact manifest.csv entry")
+    manifest_path = root / "manifest.csv"
+    manifest_bytes = _read_regular_nofollow(manifest_path, "dataset manifest")
+    if hashlib.sha256(manifest_bytes).hexdigest() != expected:
+        raise ValueError(f"manifest.csv checksum does not match {root / 'checksums.sha256'}")
+    return checksum_bytes, manifest_bytes
+
+
+def precomputed_dataset_checksum(dataset_root) -> str:
+    """Return the canonical identity without opening authoritative payloads.
+
+    Training uses the already-built ``checksums.sha256`` bytes as the immutable
+    dataset identity.  This validates only the manifest syntax and never stats,
+    opens, or rehashes any chart named by it.  The full ``dataset_checksum``
+    verifier remains available to dataset build/audit workflows.
+    """
+
+    root = Path(dataset_root)
+    checksum_bytes, _ = _verified_manifest_bytes(root)
+    return hashlib.sha256(checksum_bytes).hexdigest()
+
+
+def _parse_manifest(
+    dataset_root, manifest_bytes: bytes | None = None
+) -> tuple[Path, pd.DataFrame]:
     root = Path(dataset_root)
     path = root / "manifest.csv"
-    if not path.is_file():
-        raise FileNotFoundError(f"dataset manifest is missing: {path}")
-    manifest = pd.read_csv(path, keep_default_na=False)
+    if manifest_bytes is None:
+        if not path.is_file():
+            raise FileNotFoundError(f"dataset manifest is missing: {path}")
+        manifest = pd.read_csv(path, keep_default_na=False)
+    else:
+        manifest = pd.read_csv(io.BytesIO(manifest_bytes), keep_default_na=False)
     missing = [column for column in MANIFEST_COLUMNS if column not in manifest.columns]
     if missing:
         raise ValueError(f"manifest missing required columns: {', '.join(missing)}")
@@ -588,6 +637,75 @@ def _validate_manifest_paths(root: Path, rows: pd.DataFrame) -> None:
             )
 
 
+def _validate_selected_manifest_paths(
+    root: Path, rows: pd.DataFrame, split: str, mode: str
+) -> None:
+    """Validate one split/mode without following a path into another split."""
+
+    resolved_root = root.resolve(strict=True)
+    expected_relative = Path("charts") / split / mode
+    expected_lexical = resolved_root / expected_relative
+    expected_directory = root / expected_relative
+    current_expected = root
+    for component in expected_relative.parts:
+        current_expected = current_expected / component
+        try:
+            component_stat = current_expected.lstat()
+        except FileNotFoundError as error:
+            raise FileNotFoundError(
+                f"canonical split/mode directory is missing: {current_expected}"
+            ) from error
+        if stat.S_ISLNK(component_stat.st_mode):
+            raise ValueError(
+                "canonical split/mode directory must not traverse a symbolic link: "
+                f"{current_expected}"
+            )
+        if not stat.S_ISDIR(component_stat.st_mode):
+            raise ValueError(
+                f"canonical split/mode path is not a directory: {current_expected}"
+            )
+    expected_resolved = current_expected.resolve(strict=True)
+    if expected_resolved != expected_lexical:
+        raise ValueError(
+            f"canonical split/mode directory must not be a symbolic link: {expected_directory}"
+        )
+
+    for canonical_path in rows["canonical_path"]:
+        relative = Path(canonical_path)
+        try:
+            suffix = relative.relative_to(expected_relative)
+        except ValueError as error:
+            raise ValueError(
+                f"selected canonical path must begin {expected_relative.as_posix()}/: "
+                f"{canonical_path}"
+            ) from error
+        if relative.is_absolute() or not suffix.parts or ".." in suffix.parts:
+            raise ValueError(
+                f"selected canonical path must begin {expected_relative.as_posix()}/: "
+                f"{canonical_path}"
+            )
+
+        current = root
+        for component in relative.parts:
+            current = current / component
+            try:
+                current_stat = current.lstat()
+            except FileNotFoundError as error:
+                raise FileNotFoundError(f"canonical chart is missing: {current}") from error
+            if stat.S_ISLNK(current_stat.st_mode):
+                raise ValueError(
+                    f"selected canonical path must not traverse a symbolic link: {current}"
+                )
+        if not stat.S_ISREG(current_stat.st_mode):
+            raise ValueError(f"canonical chart is not a regular file: {current}")
+        resolved = current.resolve(strict=True)
+        if not _path_is_below(resolved, expected_resolved):
+            raise ValueError(
+                "selected canonical chart resolves outside its exact split/mode "
+                f"directory: {canonical_path}"
+            )
+
+
 def load_manifest(dataset_root) -> pd.DataFrame:
     """Load a canonical manifest and validate every canonical chart path."""
 
@@ -603,11 +721,13 @@ def load_manifest_split(dataset_root, split: str, mode: str) -> pd.DataFrame:
         raise ValueError("split must be one of: train, val, test")
     if mode not in PANEL_VOCAB_SIZES:
         raise ValueError("mode must be singles or doubles")
-    root, manifest = _parse_manifest(dataset_root)
+    root = Path(dataset_root)
+    _, manifest_bytes = _verified_manifest_bytes(root)
+    root, manifest = _parse_manifest(root, manifest_bytes)
     selected = manifest.loc[
         (manifest["split"] == split) & (manifest["mode"] == mode)
     ].copy()
-    _validate_manifest_paths(root, selected)
+    _validate_selected_manifest_paths(root, selected, split, mode)
     return selected
 
 

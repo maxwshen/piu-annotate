@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from contextlib import contextmanager, nullcontext
 import csv
+import ctypes
 import errno
 import fcntl
 import hashlib
@@ -41,6 +42,7 @@ CHECKPOINT_SCHEMA_VERSION = "limbuse-transformer-checkpoint-v1"
 SCHEDULE_PLAN_SCHEMA_VERSION = "limbuse-transformer-schedule-plan-v1"
 EPOCH_TRANSACTION_SCHEMA_VERSION = "limbuse-transformer-epoch-transaction-v1"
 _EPOCH_TRANSACTION_NAME = ".epoch-transaction"
+_EPOCH_GARBAGE_PREFIX = ".epoch-transaction.garbage-"
 _EPOCH_ARTIFACTS = ("history.csv", "best.pt", "last.pt")
 
 
@@ -1098,6 +1100,11 @@ def save_checkpoint(
         "versions": _versions(),
     }
     _validate_checkpoint_payload(payload, model.config.mode, dataset_checksum)
+    _validate_model_state_structure(model, payload)
+    if payload["optimizer_state"] is not None:
+        _validate_optimizer_scheduler_compatibility(
+            model, payload, selected_config
+        )
     _atomic_torch_save(payload, path)
     return {key: value for key, value in payload.items() if key != "model_state"}
 
@@ -1224,6 +1231,11 @@ def _validate_checkpoint_payload(
         for name, value in state.items()
     ):
         raise ValueError("checkpoint model state must contain only named tensors")
+    for name, value in state.items():
+        if (value.is_floating_point() or value.is_complex()) and not torch.isfinite(
+            value
+        ).all():
+            raise ValueError(f"checkpoint model state {name} is nonfinite")
     for name in ("seed", "epoch", "global_step", "stale_epochs", "model_parameter_count"):
         value = payload[name]
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -1231,12 +1243,6 @@ def _validate_checkpoint_payload(
     best_value = payload["best_teacher_nll"]
     if isinstance(best_value, bool) or not isinstance(best_value, numbers.Real):
         raise ValueError("checkpoint best_teacher_nll must be a real number")
-    if sum(value.numel() for value in state.values()) != payload[
-        "model_parameter_count"
-    ]:
-        raise ValueError(
-            "checkpoint model state tensor sizes do not match model_parameter_count"
-        )
     version_names = {"torch", "cuda", "numpy", "piu_annotate"}
     if (
         not isinstance(payload["versions"], dict)
@@ -1267,15 +1273,158 @@ def _validate_checkpoint_payload(
     return model_config, training_config, stats
 
 
+def _validate_model_state_structure(model: LimbTransformer, payload: dict) -> None:
+    expected = model.state_dict()
+    actual = payload["model_state"]
+    if set(actual) != set(expected):
+        raise ValueError("checkpoint model state keys do not match model config")
+    for name, expected_value in expected.items():
+        actual_value = actual[name]
+        if actual_value.shape != expected_value.shape:
+            raise ValueError(f"checkpoint model state {name} has incompatible shape")
+        if actual_value.dtype != expected_value.dtype:
+            raise ValueError(f"checkpoint model state {name} has incompatible dtype")
+        if actual_value.layout != expected_value.layout:
+            raise ValueError(f"checkpoint model state {name} has incompatible layout")
+    parameter_count = sum(parameter.numel() for parameter in model.parameters())
+    if payload["model_parameter_count"] != parameter_count:
+        raise ValueError(
+            "checkpoint model parameter count does not match its model config"
+        )
+
+
+def _finite_close(actual, expected, description: str) -> None:
+    if (
+        isinstance(actual, bool)
+        or not isinstance(actual, numbers.Real)
+        or not math.isfinite(float(actual))
+        or not math.isclose(
+            float(actual), float(expected), rel_tol=1e-12, abs_tol=1e-15
+        )
+    ):
+        raise ValueError(f"checkpoint {description} is incompatible")
+
+
+def _validate_optimizer_param_groups(
+    optimizer: torch.optim.Optimizer,
+    scheduler: torch.optim.lr_scheduler.LRScheduler,
+    payload: dict,
+    training_config: TrainingConfig,
+) -> None:
+    optimizer_state = payload["optimizer_state"]
+    scheduler_state = payload["scheduler_state"]
+    if not isinstance(optimizer_state, dict) or set(optimizer_state) != {
+        "state",
+        "param_groups",
+    }:
+        raise ValueError("checkpoint optimizer state schema is invalid")
+    if not isinstance(optimizer_state["state"], dict) or not isinstance(
+        optimizer_state["param_groups"], list
+    ):
+        raise ValueError("checkpoint optimizer state schema is invalid")
+    expected_groups = optimizer.state_dict()["param_groups"]
+    actual_groups = optimizer_state["param_groups"]
+    if len(actual_groups) != len(expected_groups):
+        raise ValueError("checkpoint optimizer parameter group count is incompatible")
+
+    all_parameter_ids = []
+    for group_index, (actual, expected) in enumerate(
+        zip(actual_groups, expected_groups, strict=True)
+    ):
+        if not isinstance(actual, dict) or set(actual) != set(expected):
+            raise ValueError(
+                f"checkpoint optimizer group {group_index} schema is incompatible"
+            )
+        if actual["params"] != expected["params"]:
+            raise ValueError(
+                "checkpoint optimizer parameter membership/order is incompatible"
+            )
+        all_parameter_ids.extend(expected["params"])
+        for name, expected_value in expected.items():
+            if name in {"params", "lr"}:
+                continue
+            actual_value = actual[name]
+            if isinstance(expected_value, tuple):
+                if (
+                    not isinstance(actual_value, tuple)
+                    or len(actual_value) != len(expected_value)
+                ):
+                    raise ValueError(
+                        f"checkpoint optimizer group {name} is incompatible"
+                    )
+                for actual_item, expected_item in zip(
+                    actual_value, expected_value, strict=True
+                ):
+                    _finite_close(
+                        actual_item,
+                        expected_item,
+                        f"optimizer group {name}",
+                    )
+            elif isinstance(expected_value, numbers.Real) and not isinstance(
+                expected_value, bool
+            ):
+                _finite_close(
+                    actual_value, expected_value, f"optimizer group {name}"
+                )
+            elif actual_value != expected_value:
+                raise ValueError(
+                    f"checkpoint optimizer group {name} is incompatible"
+                )
+
+    if len(all_parameter_ids) != len(set(all_parameter_ids)):
+        raise ValueError("runtime optimizer parameter membership is duplicated")
+    if any(
+        isinstance(parameter_id, bool)
+        or not isinstance(parameter_id, int)
+        or parameter_id not in set(all_parameter_ids)
+        for parameter_id in optimizer_state["state"]
+    ):
+        raise ValueError("checkpoint optimizer state has unknown parameter membership")
+
+    expected_scheduler_state = scheduler.state_dict()
+    if not isinstance(scheduler_state, dict) or set(scheduler_state) != set(
+        expected_scheduler_state
+    ):
+        raise ValueError("checkpoint scheduler state schema is invalid")
+    if scheduler_state["lr_lambdas"] != expected_scheduler_state["lr_lambdas"]:
+        raise ValueError("checkpoint scheduler lambda schema is incompatible")
+    for name in ("verbose", "_get_lr_called_within_step"):
+        if scheduler_state[name] != expected_scheduler_state[name]:
+            raise ValueError(f"checkpoint scheduler {name} is incompatible")
+    if scheduler_state["_step_count"] != payload["global_step"] + 1:
+        raise ValueError("checkpoint scheduler update count is incompatible")
+    base_lrs = scheduler_state["base_lrs"]
+    last_lrs = scheduler_state["_last_lr"]
+    if len(base_lrs) != len(expected_groups) or len(last_lrs) != len(expected_groups):
+        raise ValueError("checkpoint scheduler learning rate group count is incompatible")
+    for group_index, (actual_group, base_lr, last_lr) in enumerate(
+        zip(actual_groups, base_lrs, last_lrs, strict=True)
+    ):
+        _finite_close(
+            base_lr,
+            training_config.learning_rate,
+            "scheduler base learning rate",
+        )
+        expected_current = training_config.learning_rate * float(
+            scheduler.lr_lambdas[group_index](payload["global_step"])
+        )
+        _finite_close(
+            last_lr, expected_current, "scheduler current learning rate"
+        )
+        _finite_close(
+            actual_group["lr"], expected_current, "optimizer current lr"
+        )
+        _finite_close(
+            actual_group["lr"], last_lr, "optimizer/scheduler learning rate"
+        )
+
+
 def _validate_optimizer_scheduler_compatibility(
     model: LimbTransformer,
     payload: dict,
     training_config: TrainingConfig,
 ) -> None:
-    try:
-        model.load_state_dict(payload["model_state"], strict=True)
-    except RuntimeError as error:
-        raise ValueError(f"checkpoint model state is incompatible: {error}") from error
+    _validate_model_state_structure(model, payload)
     if payload["optimizer_state"] is None:
         return
     optimizer = torch.optim.AdamW(
@@ -1285,6 +1434,9 @@ def _validate_optimizer_scheduler_compatibility(
     )
     scheduler = build_scheduler(
         optimizer, payload["total_updates"], training_config.warmup_fraction
+    )
+    _validate_optimizer_param_groups(
+        optimizer, scheduler, payload, training_config
     )
     try:
         optimizer.load_state_dict(payload["optimizer_state"])
@@ -1313,6 +1465,7 @@ def load_checkpoint(path, expected_mode: str, expected_dataset_checksum: str):
         payload, expected_mode, expected_dataset_checksum
     )
     model = LimbTransformer(model_config)
+    _validate_model_state_structure(model, payload)
     try:
         model.load_state_dict(payload["model_state"], strict=True)
     except RuntimeError as error:
@@ -1479,26 +1632,119 @@ def _sha256_bytes(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _remove_transaction_tree(transaction: Path) -> None:
-    """Remove only the invocation-owned transaction tree, refusing special files."""
+def _remove_garbage_tree(path: Path) -> None:
+    """Remove a retired tree without ever following a symbolic link."""
 
-    if not transaction.exists():
+    try:
+        path_stat = path.lstat()
+    except FileNotFoundError:
         return
-    if transaction.is_symlink() or not transaction.is_dir():
-        raise RuntimeError(f"epoch transaction path is unsafe: {transaction}")
-    children = sorted(
-        transaction.rglob("*"), key=lambda path: len(path.parts), reverse=True
+    if not stat.S_ISDIR(path_stat.st_mode) or stat.S_ISLNK(path_stat.st_mode):
+        path.unlink()
+        return
+    with os.scandir(path) as entries:
+        names = [entry.name for entry in entries]
+    for name in names:
+        _remove_garbage_tree(path / name)
+    path.rmdir()
+
+
+def _rename_transaction_noreplace(
+    parent_descriptor: int, source_name: str, garbage_name: str
+) -> None:
+    """Linux renameat2(RENAME_NOREPLACE) relative to a pinned output fd."""
+
+    try:
+        renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
+    except AttributeError as error:
+        raise RuntimeError("renameat2 is required for safe epoch cleanup") from error
+    renameat2.argtypes = (
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_int,
+        ctypes.c_char_p,
+        ctypes.c_uint,
     )
-    for child in children:
-        child_stat = child.lstat()
-        if stat.S_ISREG(child_stat.st_mode):
-            child.unlink()
-        elif stat.S_ISDIR(child_stat.st_mode):
-            child.rmdir()
-        else:
-            raise RuntimeError(f"epoch transaction contains an unsafe entry: {child}")
-    transaction.rmdir()
-    _fsync_directory(transaction.parent)
+    renameat2.restype = ctypes.c_int
+    result = renameat2(
+        parent_descriptor,
+        os.fsencode(source_name),
+        parent_descriptor,
+        os.fsencode(garbage_name),
+        1,  # RENAME_NOREPLACE
+    )
+    if result != 0:
+        error_number = ctypes.get_errno()
+        raise OSError(
+            error_number,
+            os.strerror(error_number),
+            f"{source_name} -> {garbage_name}",
+        )
+
+
+def _fsync_retired_transaction_parent(parent_descriptor: int) -> None:
+    os.fsync(parent_descriptor)
+
+
+def _fsync_garbage_cleanup(output: Path) -> None:
+    _fsync_directory(output)
+
+
+def _retire_transaction_tree(output: Path, transaction: Path) -> Path:
+    """Establish cleanup state by durable no-replace rename, then best-effort delete."""
+
+    if transaction.parent != output or transaction.name != _EPOCH_TRANSACTION_NAME:
+        raise RuntimeError("epoch transaction cleanup target is not invocation-owned")
+    flags = os.O_RDONLY
+    if hasattr(os, "O_DIRECTORY"):
+        flags |= os.O_DIRECTORY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    parent_descriptor = os.open(output, flags)
+    garbage_name = (
+        f"{_EPOCH_GARBAGE_PREFIX}{os.getpid()}-{secrets.token_hex(8)}"
+    )
+    try:
+        _rename_transaction_noreplace(
+            parent_descriptor, transaction.name, garbage_name
+        )
+        _fsync_retired_transaction_parent(parent_descriptor)
+    finally:
+        os.close(parent_descriptor)
+    garbage = output / garbage_name
+    try:
+        _remove_garbage_tree(garbage)
+        _fsync_garbage_cleanup(output)
+    except (OSError, RuntimeError):
+        # The durable garbage name is explicitly ignorable. A later entry will
+        # retry removal, while training/resume is free to use the coherent set.
+        pass
+    return garbage
+
+
+def _cleanup_epoch_transaction_garbage(output: Path) -> None:
+    """Best-effort cleanup of retired trees; garbage never blocks resume."""
+
+    try:
+        names = [
+            entry.name
+            for entry in os.scandir(output)
+            if entry.name.startswith(_EPOCH_GARBAGE_PREFIX)
+        ]
+    except OSError:
+        return
+    changed = False
+    for name in names:
+        try:
+            _remove_garbage_tree(output / name)
+            changed = True
+        except (OSError, RuntimeError):
+            continue
+    if changed:
+        try:
+            _fsync_garbage_cleanup(output)
+        except OSError:
+            pass
 
 
 def _validated_transaction_journal(transaction: Path) -> dict:
@@ -1591,6 +1837,7 @@ def _verify_visible_artifacts(output: Path, journal: dict, version: str) -> None
 def _recover_epoch_transaction(output: Path) -> None:
     """Recover the explicit epoch commit protocol before exposing checkpoints."""
 
+    _cleanup_epoch_transaction_garbage(output)
     transaction = output / _EPOCH_TRANSACTION_NAME
     if not transaction.exists():
         return
@@ -1607,7 +1854,7 @@ def _recover_epoch_transaction(output: Path) -> None:
     else:
         _rollback_epoch_transaction(output, transaction, journal)
         _verify_visible_artifacts(output, journal, "previous")
-    _remove_transaction_tree(transaction)
+    _retire_transaction_tree(output, transaction)
 
 
 def _commit_prepared_epoch_transaction(
@@ -1652,9 +1899,9 @@ def _commit_prepared_epoch_transaction(
         if not (transaction / "commit.marker").exists():
             _rollback_epoch_transaction(output, transaction, journal)
             _verify_visible_artifacts(output, journal, "previous")
-            _remove_transaction_tree(transaction)
+            _retire_transaction_tree(output, transaction)
         raise
-    _remove_transaction_tree(transaction)
+    _retire_transaction_tree(output, transaction)
 
 
 _HISTORY_COLUMNS = (
@@ -1992,7 +2239,7 @@ def _commit_epoch_artifacts(
         # A journal means installation began and the transaction helper either
         # recovered the old version or deliberately retained recovery evidence.
         if transaction.exists() and not (transaction / "journal.json").exists():
-            _remove_transaction_tree(transaction)
+            _retire_transaction_tree(output, transaction)
         raise
 
 
