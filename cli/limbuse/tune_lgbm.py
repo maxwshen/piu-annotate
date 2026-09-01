@@ -41,12 +41,6 @@ def _candidates() -> list[dict]:
     return [
         {"name": "baseline", "num_boost_round": 100},
         {
-            "name": "leaves15_lr05_200",
-            "num_leaves": 15,
-            "learning_rate": 0.05,
-            "num_boost_round": 200,
-        },
-        {
             "name": "leaves31_minleaf50_lr05_200",
             "num_leaves": 31,
             "min_data_in_leaf": 50,
@@ -59,30 +53,6 @@ def _candidates() -> list[dict]:
             "min_data_in_leaf": 50,
             "learning_rate": 0.05,
             "num_boost_round": 200,
-        },
-        {
-            "name": "leaves127_minleaf100_lr05_200",
-            "num_leaves": 127,
-            "min_data_in_leaf": 100,
-            "learning_rate": 0.05,
-            "num_boost_round": 200,
-        },
-        {
-            "name": "leaves31_subsample_lr05_200",
-            "num_leaves": 31,
-            "min_data_in_leaf": 50,
-            "feature_fraction": 0.8,
-            "bagging_fraction": 0.8,
-            "bagging_freq": 1,
-            "learning_rate": 0.05,
-            "num_boost_round": 200,
-        },
-        {
-            "name": "leaves63_minleaf100_lr03_300",
-            "num_leaves": 63,
-            "min_data_in_leaf": 100,
-            "learning_rate": 0.03,
-            "num_boost_round": 300,
         },
     ]
 
