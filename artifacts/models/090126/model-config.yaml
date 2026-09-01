@@ -1,0 +1,11 @@
+model: lightgbm
+model.name: 'lgbm-090126'
+model.dir: artifacts/models/090126
+model.arrows_to_limb-singles: singles-arrows_to_limb.txt
+model.arrowlimbs_to_limb-singles: singles-arrowlimbs_to_limb.txt
+model.arrows_to_matchnext-singles: singles-arrows_to_matchnext.txt
+model.arrows_to_matchprev-singles: singles-arrows_to_matchprev.txt
+model.arrows_to_limb-doubles: doubles-arrows_to_limb.txt
+model.arrowlimbs_to_limb-doubles: doubles-arrowlimbs_to_limb.txt
+model.arrows_to_matchnext-doubles: doubles-arrows_to_matchnext.txt
+model.arrows_to_matchprev-doubles: doubles-arrows_to_matchprev.txt
