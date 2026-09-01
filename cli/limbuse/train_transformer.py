@@ -60,10 +60,6 @@ def _training_device(value: str) -> torch.device:
         name = torch.cuda.get_device_name(device)
         capability = torch.cuda.get_device_capability(device)
         bf16_supported = torch.cuda.is_bf16_supported()
-        if device.index == 3:
-            raise RuntimeError(
-                "cuda:3 is reserved for the host display and must not be used for A100 training"
-            )
         if "A100" not in name.upper():
             raise RuntimeError(
                 f"CUDA transformer training requires an A100; cuda:{device.index} is {name}"

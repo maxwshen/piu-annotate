@@ -248,8 +248,9 @@ def test_cuda_validation_queries_the_explicit_selected_device(monkeypatch):
     assert all(selected == (index,) for _, index, selected in queries)
     with pytest.raises(RuntimeError, match="A100"):
         _training_device("cuda:1")
-    with pytest.raises(RuntimeError, match="cuda:3"):
-        _training_device("cuda:3")
+    # CUDA can omit a display-only physical GPU and renumber the remaining
+    # compute devices, so logical index 3 is valid when it identifies an A100.
+    assert _training_device("cuda:3").index == 3
 
 
 def test_tiny_cpu_cli_smoke_writes_reloadable_best_and_last(
