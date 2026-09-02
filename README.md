@@ -8,7 +8,13 @@ In principle, the annotation code provided here can be used for any Pump It Up s
 
 ## Setup
 ```bash
-conda env create -f environment.yaml
+conda env create -f environment.yml
+conda activate piu-annotate
+```
+
+Verify the CUDA PyTorch installation:
+```bash
+python -c "import torch; print(torch.__version__, torch.cuda.get_device_name(0))"
 ```
 
 ## Preparing input files

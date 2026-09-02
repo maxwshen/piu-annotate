@@ -1,0 +1,138 @@
+{
+  "code_revision": "3da31fe9e269526428b0416ad11842ddf11b91f8",
+  "counts": {
+    "canonical_charts": 855,
+    "conflict_candidates": 66,
+    "duplicate_sources": 72,
+    "masked_downpress_targets": 37,
+    "masked_labels": 1285,
+    "source_charts": 961
+  },
+  "distribution": {
+    "test": {
+      "arrows": 75432,
+      "charts": 121,
+      "level_bands": {
+        "01-09": {
+          "arrows": 4914,
+          "charts": 16
+        },
+        "10-14": {
+          "arrows": 6735,
+          "charts": 16
+        },
+        "15-19": {
+          "arrows": 21051,
+          "charts": 36
+        },
+        "20-24": {
+          "arrows": 36348,
+          "charts": 47
+        },
+        "25+": {
+          "arrows": 6384,
+          "charts": 6
+        }
+      },
+      "modes": {
+        "doubles": {
+          "arrows": 49447,
+          "charts": 77
+        },
+        "singles": {
+          "arrows": 25985,
+          "charts": 44
+        }
+      },
+      "song_groups": 65
+    },
+    "train": {
+      "arrows": 408962,
+      "charts": 612,
+      "level_bands": {
+        "01-09": {
+          "arrows": 14213,
+          "charts": 45
+        },
+        "10-14": {
+          "arrows": 31096,
+          "charts": 75
+        },
+        "15-19": {
+          "arrows": 119986,
+          "charts": 205
+        },
+        "20-24": {
+          "arrows": 203744,
+          "charts": 251
+        },
+        "25+": {
+          "arrows": 39923,
+          "charts": 36
+        }
+      },
+      "modes": {
+        "doubles": {
+          "arrows": 258633,
+          "charts": 369
+        },
+        "singles": {
+          "arrows": 150329,
+          "charts": 243
+        }
+      },
+      "song_groups": 304
+    },
+    "val": {
+      "arrows": 81665,
+      "charts": 122,
+      "level_bands": {
+        "01-09": {
+          "arrows": 2087,
+          "charts": 8
+        },
+        "10-14": {
+          "arrows": 3899,
+          "charts": 10
+        },
+        "15-19": {
+          "arrows": 23509,
+          "charts": 41
+        },
+        "20-24": {
+          "arrows": 46771,
+          "charts": 58
+        },
+        "25+": {
+          "arrows": 5399,
+          "charts": 5
+        }
+      },
+      "modes": {
+        "doubles": {
+          "arrows": 57674,
+          "charts": 82
+        },
+        "singles": {
+          "arrows": 23991,
+          "charts": 40
+        }
+      },
+      "song_groups": 65
+    }
+  },
+  "hashes": {
+    "audits_sha256": "9965bb487ddbd63a6caa118b4710ac65cf6ae9be9adbd49dfe66264bc09becf7",
+    "canonical_charts_sha256": "4a3e37a1c9a2690cc8b809f788aa4bba9548b1958ed0bda9e3245fe3b108f373",
+    "manifest_sha256": "79faac20e2b9796669e2f4b14e8516265561858e8fe972f8a985a70fb1a111a3",
+    "source_snapshot_sha256": "df92e1974242667204dc7b8bca2ce52a4664d7fefced829b3d9154fc5354e66a"
+  },
+  "schema_version": "limbuse-canonical-dataset-v1",
+  "seed": 260831,
+  "source_root_name": "manual-chartstructs",
+  "split_ratios": {
+    "test": 0.15,
+    "train": 0.7,
+    "val": 0.15
+  }
+}

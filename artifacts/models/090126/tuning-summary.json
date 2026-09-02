@@ -1,0 +1,187 @@
+{
+  "candidates": [
+    {
+      "name": "baseline",
+      "num_boost_round": 100
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 20,
+      "name": "leaves15_minleaf20_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 15
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 50,
+      "name": "leaves15_minleaf50_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 15
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 100,
+      "name": "leaves15_minleaf100_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 15
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 20,
+      "name": "leaves31_minleaf20_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 31
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 50,
+      "name": "leaves31_minleaf50_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 31
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 100,
+      "name": "leaves31_minleaf100_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 31
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 20,
+      "name": "leaves63_minleaf20_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 63
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 50,
+      "name": "leaves63_minleaf50_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 63
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 100,
+      "name": "leaves63_minleaf100_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 63
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 20,
+      "name": "leaves127_minleaf20_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 127
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 50,
+      "name": "leaves127_minleaf50_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 127
+    },
+    {
+      "learning_rate": 0.05,
+      "min_data_in_leaf": 100,
+      "name": "leaves127_minleaf100_lr05_200",
+      "num_boost_round": 200,
+      "num_leaves": 127
+    },
+    {
+      "learning_rate": 0.03,
+      "min_data_in_leaf": 50,
+      "name": "leaves31_minleaf50_lr03_300",
+      "num_boost_round": 300,
+      "num_leaves": 31
+    },
+    {
+      "learning_rate": 0.03,
+      "min_data_in_leaf": 50,
+      "name": "leaves63_minleaf50_lr03_300",
+      "num_boost_round": 300,
+      "num_leaves": 63
+    },
+    {
+      "learning_rate": 0.03,
+      "min_data_in_leaf": 50,
+      "name": "leaves127_minleaf50_lr03_300",
+      "num_boost_round": 300,
+      "num_leaves": 127
+    }
+  ],
+  "dataset_checksum": "bf87a42879151293ec76ea29fa2f20d6bbfb73f455012313002dc97c913791ad",
+  "results": {
+    "doubles": {
+      "arrowlimbs_to_limb": {
+        "candidate": "leaves127_minleaf20_lr05_200",
+        "metrics": {
+          "accuracy": 0.9955436101959424,
+          "logloss": 0.015434145698513872,
+          "rounds": 200
+        }
+      },
+      "arrows_to_limb": {
+        "candidate": "leaves127_minleaf20_lr05_200",
+        "metrics": {
+          "accuracy": 0.9634992196982833,
+          "logloss": 0.10263550979904343,
+          "rounds": 200
+        }
+      },
+      "arrows_to_matchnext": {
+        "candidate": "leaves127_minleaf100_lr05_200",
+        "metrics": {
+          "accuracy": 0.9764683441136178,
+          "logloss": 0.06675518689783043,
+          "rounds": 200
+        }
+      },
+      "arrows_to_matchprev": {
+        "candidate": "leaves127_minleaf100_lr05_200",
+        "metrics": {
+          "accuracy": 0.9763296165918116,
+          "logloss": 0.06741330691656364,
+          "rounds": 200
+        }
+      }
+    },
+    "singles": {
+      "arrowlimbs_to_limb": {
+        "candidate": "leaves127_minleaf100_lr05_200",
+        "metrics": {
+          "accuracy": 0.9956231763234681,
+          "logloss": 0.013761180730015683,
+          "rounds": 200
+        }
+      },
+      "arrows_to_limb": {
+        "candidate": "leaves127_minleaf100_lr05_200",
+        "metrics": {
+          "accuracy": 0.9634014172571905,
+          "logloss": 0.0992766830415253,
+          "rounds": 200
+        }
+      },
+      "arrows_to_matchnext": {
+        "candidate": "leaves127_minleaf50_lr05_200",
+        "metrics": {
+          "accuracy": 0.9699862436950268,
+          "logloss": 0.0841996916192245,
+          "rounds": 200
+        }
+      },
+      "arrows_to_matchprev": {
+        "candidate": "leaves127_minleaf20_lr05_200",
+        "metrics": {
+          "accuracy": 0.9713201884196924,
+          "logloss": 0.08264449719904092,
+          "rounds": 200
+        }
+      }
+    }
+  },
+  "schema_version": "limbuse-lightgbm-tuning-v1",
+  "seed": 260901,
+  "selection": "minimum validation binary logloss per mode/task"
+}
